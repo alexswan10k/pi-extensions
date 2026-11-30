@@ -12,7 +12,7 @@ import {
 	partition,
 	physicalBatchSize,
 	rankMatches,
-} from "./jev-search.ts";
+} from "../lib/jev-search.ts";
 
 // --- physicalBatchSize: reads the real field, per model, and falls back safely ---
 const srv = http.createServer((req, res) => {

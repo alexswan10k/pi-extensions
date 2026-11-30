@@ -28,7 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { checkPath } from "./ringfence.ts";
-import { chunkCharsFor, historyUnits, matchQuestion, partition, physicalBatchSize, rankMatches, type Scored, type Unit } from "./jev-search.ts";
+import { chunkCharsFor, historyUnits, matchQuestion, partition, physicalBatchSize, rankMatches, type Scored, type Unit } from "../lib/jev-search.ts";
 
 // Defaults for the pi tools and the jev CLI. The CLI passes its own model/base per call,
 // so jev can run on different models from the session's.

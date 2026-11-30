@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ext = (f) => import(path.join(here, "..", "extensions", f));
 const askJev = await ext("ask-jev.ts");
-const search = await ext("jev-search.ts");
+const search = await import(path.join(here, "..", "lib", "jev-search.ts"));
 const { MODEL, BASE, CONCURRENCY, MAX_CHARS, MAX_FILES, MAX_IMAGE_BYTES, fittedAsk, expandFiles, mapPool, readCapped } = askJev;
 const { branchFromSessionLines, chunkCharsFor, historyUnits, matchQuestion, partition, physicalBatchSize, rankMatches } = search;
 
