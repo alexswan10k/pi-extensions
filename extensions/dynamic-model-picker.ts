@@ -1,0 +1,294 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+
+export type SourceType = "lmstudio" | "unsloth" | "openai";
+
+export interface Source {
+	type: SourceType;
+	provider: string;
+	urls: string[];
+	token?: string;
+}
+
+export interface DiscoveredModel {
+	id: string;
+	name?: string;
+	contextWindow?: number;
+	vision?: boolean;
+}
+
+export interface Candidate {
+	model: any;
+	source: Source;
+	discovered: DiscoveredModel;
+	base: string;
+	order: number;
+}
+
+export interface ResolveOptions {
+	homeDir?: string;
+	configPath?: string;
+}
+
+type FetchLike = (url: string, init?: any) => Promise<any>;
+
+const DEFAULT_LM_STUDIO_URL = "http://127.0.0.1:1234";
+const DEFAULT_UNSLOTH_URL = "http://127.0.0.1:8888/v1";
+const FETCH_TIMEOUT_MS = 2500;
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const SOURCE_TYPES: SourceType[] = ["lmstudio", "unsloth", "openai"];
+
+function agentDir(homeDir: string): string {
+	return path.join(homeDir, ".pi", "agent");
+}
+
+function readJson(file: string): any {
+	try {
+		if (!fs.existsSync(file)) return null;
+		return JSON.parse(fs.readFileSync(file, "utf8"));
+	} catch {
+		return null;
+	}
+}
+
+function resolveValue(value: unknown): string | undefined {
+	if (typeof value !== "string" || !value) return undefined;
+	const match = value.match(/^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))$/);
+	if (!match) return value;
+	return process.env[match[1] || match[2]] || value;
+}
+
+function trimUrl(value: string): string {
+	return value.replace(/\/+$/, "");
+}
+
+function hostRoot(base: string): string {
+	return trimUrl(base.replace(/\/v1\/?$/, ""));
+}
+
+function normalizeSource(raw: any): Source | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const type = String(raw.type || "openai").toLowerCase() as SourceType;
+	if (!SOURCE_TYPES.includes(type)) return undefined;
+	const provider = String(raw.provider || (type === "lmstudio" ? "lmstudio" : type));
+	const rawUrls = Array.isArray(raw.url) ? raw.url : Array.isArray(raw.urls) ? raw.urls : [raw.url];
+	const urls = rawUrls
+		.map(resolveValue)
+		.filter((value): value is string => Boolean(value))
+		.map(trimUrl);
+	if (!urls.length) return undefined;
+	const token = resolveValue(raw.token) || resolveValue(raw.apiKey);
+	return { type, provider, urls, ...(token ? { token } : {}) };
+}
+
+function lmStudioSources(dir: string): Source[] {
+	const config = readJson(path.join(dir, "lmstudio.json"));
+	if (Array.isArray(config?.urls) && config.urls.length) {
+		return config.urls
+			.map((entry: any) =>
+				normalizeSource({
+					type: "lmstudio",
+					provider: `lmstudio/${entry?.name}`,
+					url: entry?.url,
+					token: entry?.token,
+				}),
+			)
+			.filter((source): source is Source => Boolean(source));
+	}
+	const source = normalizeSource({ type: "lmstudio", url: config?.url || DEFAULT_LM_STUDIO_URL });
+	return source ? [source] : [];
+}
+
+function unslothSources(dir: string): Source[] {
+	const config = readJson(path.join(dir, "models.json"));
+	const provider = config?.providers?.unsloth;
+	const urls: string[] = [];
+	if (provider?.baseUrl) urls.push(provider.baseUrl);
+	urls.push(DEFAULT_UNSLOTH_URL);
+	const source = normalizeSource({
+		type: "unsloth",
+		provider: "unsloth",
+		url: [...new Set(urls)],
+		token: provider?.apiKey,
+	});
+	return source ? [source] : [];
+}
+
+export function resolveSources(options: ResolveOptions = {}): Source[] {
+	const home = options.homeDir || os.homedir();
+	const dir = agentDir(home);
+	const configPath = options.configPath || process.env.DYNAMIC_MODEL_PICKER_CONFIG || path.join(dir, "dynamic-model-picker.json");
+	const config = readJson(configPath);
+	if (Array.isArray(config?.sources) && config.sources.length) {
+		return config.sources.map(normalizeSource).filter((source): source is Source => Boolean(source));
+	}
+	return [...unslothSources(dir), ...lmStudioSources(dir)];
+}
+
+interface Endpoint {
+	base: string;
+	url: string;
+}
+
+function endpointsFor(source: Source): Endpoint[] {
+	if (source.type === "lmstudio") {
+		return source.urls.map((base) => ({ base, url: `${base}/api/v1/models` }));
+	}
+	if (source.type === "unsloth") {
+		return source.urls.flatMap((base) => [
+			{ base, url: `${hostRoot(base)}/api/inference/loaded-models` },
+			{ base, url: `${base}/models` },
+		]);
+	}
+	return source.urls.map((base) => ({ base, url: `${base}/models` }));
+}
+
+export function parseModels(source: Source, data: any): DiscoveredModel[] {
+	const rows: any[] = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
+	const models: DiscoveredModel[] = [];
+	for (const row of rows) {
+		if (!row || typeof row !== "object") continue;
+		if (row.task || row.audio_type || row.is_diffusion || row.type === "audio") continue;
+		let id: string | undefined;
+		let loaded = false;
+		let contextWindow: number | undefined;
+		if (source.type === "lmstudio") {
+			if (row.type && row.type !== "llm") continue;
+			if (!Array.isArray(row.loaded_instances) || !row.loaded_instances.length) continue;
+			id = row.key;
+			loaded = true;
+			contextWindow = row.loaded_instances[0]?.config?.context_length || row.max_context_length;
+		} else {
+			id = row.id || row.key;
+			loaded =
+				row.loaded === true ||
+				row.status?.value === "loaded" ||
+				(Array.isArray(row.loaded_instances) && row.loaded_instances.length > 0);
+			contextWindow = row.context_length || row.max_context_length || row.loaded_instances?.[0]?.config?.context_length;
+		}
+		if (!loaded || typeof id !== "string" || !id) continue;
+		models.push({
+			id,
+			...(row.display_name ? { name: row.display_name } : {}),
+			...(contextWindow ? { contextWindow: Number(contextWindow) } : {}),
+			...(row.capabilities?.vision ? { vision: true } : {}),
+		});
+	}
+	return models;
+}
+
+export async function discover(
+	source: Source,
+	fetchImpl: FetchLike = fetch,
+): Promise<{ models: DiscoveredModel[]; base?: string }> {
+	for (const endpoint of endpointsFor(source)) {
+		try {
+			const headers: Record<string, string> = source.token ? { Authorization: `Bearer ${source.token}` } : {};
+			const response = await fetchImpl(endpoint.url, {
+				headers,
+				signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+			});
+			if (!response.ok) continue;
+			const data = await response.json();
+			const models = parseModels(source, data);
+			if (models.length) return { models, base: endpoint.base };
+		} catch {
+			continue;
+		}
+	}
+	return { models: [] };
+}
+
+export function paramScore(id: string): number {
+	const numbers = [...String(id).matchAll(/(\d+(?:\.\d+)?)\s*b\b/gi)].map((match) => Number(match[1]));
+	return numbers.length ? Math.max(...numbers) : -1;
+}
+
+export function pickBest(candidates: Candidate[]): Candidate | undefined {
+	if (!candidates.length) return undefined;
+	return [...candidates].sort(
+		(a, b) => paramScore(b.discovered.id) - paramScore(a.discovered.id) || a.order - b.order,
+	)[0];
+}
+
+export function shouldSwitch(reason: string | undefined, argv: string[] = process.argv): boolean {
+	if (reason !== "startup") return false;
+	return !argv.some(
+		(arg) =>
+			arg === "--model" ||
+			arg === "-m" ||
+			arg === "--provider" ||
+			arg.startsWith("--model=") ||
+			arg.startsWith("--provider="),
+	);
+}
+
+function providerBaseUrl(source: Source, base: string): string {
+	return source.type === "lmstudio" ? `${base}/v1/` : base;
+}
+
+function toProviderModel(model: DiscoveredModel): ProviderModelConfig {
+	const contextWindow = Math.max(1, Number(model.contextWindow) || 128_000);
+	return {
+		id: model.id,
+		name: model.name || model.id,
+		reasoning: false,
+		input: model.vision ? ["text", "image"] : ["text"],
+		cost: ZERO_COST,
+		contextWindow,
+		maxTokens: Math.min(32_000, contextWindow),
+	};
+}
+
+function existingModels(registry: any, provider: string): ProviderModelConfig[] {
+	return (registry?.getAll?.() || [])
+		.filter((model: any) => model.provider === provider && (!model.type || model.type === "chat"))
+		.map((model: any) => ({
+			id: model.id,
+			name: model.name || model.id,
+			reasoning: Boolean(model.reasoning),
+			input: model.input || ["text"],
+			cost: model.cost || ZERO_COST,
+			contextWindow: model.contextWindow || 128_000,
+			maxTokens: model.maxTokens || 32_000,
+		}));
+}
+
+function ensureRegistered(pi: any, ctx: any, source: Source, base: string, models: DiscoveredModel[]): void {
+	const missing = models.filter((model) => !ctx?.modelRegistry?.find?.(source.provider, model.id));
+	if (!missing.length) return;
+	const byId = new Map(existingModels(ctx?.modelRegistry, source.provider).map((model) => [model.id, model]));
+	for (const model of missing) byId.set(model.id, toProviderModel(model));
+	pi.registerProvider(source.provider, {
+		name: source.provider,
+		baseUrl: providerBaseUrl(source, base),
+		api: "openai-completions",
+		apiKey: source.token || (source.type === "lmstudio" ? "lmstudio" : "local"),
+		...(source.token ? { authHeader: true } : {}),
+		models: [...byId.values()],
+	});
+}
+
+export default function (pi: ExtensionAPI) {
+	pi.on("session_start", async (event: any, ctx: any) => {
+		if (!shouldSwitch(event?.reason)) return;
+		const candidates: Candidate[] = [];
+		let order = 0;
+		for (const source of resolveSources()) {
+			const { models, base } = await discover(source);
+			if (!base) continue;
+			ensureRegistered(pi, ctx, source, base, models);
+			for (const discovered of models) {
+				const model = ctx?.modelRegistry?.find?.(source.provider, discovered.id);
+				if (model) candidates.push({ model, source, discovered, base, order: order++ });
+			}
+		}
+		const best = pickBest(candidates);
+		if (!best) return;
+		const current = ctx?.model;
+		if (current && current.provider === best.model.provider && current.id === best.model.id) return;
+		await pi.setModel(best.model);
+	});
+}

@@ -10,10 +10,11 @@ Lambdasafe's Pi extensions, version-controlled here and installed as an ordinary
 | `extensions/ringfence.ts` | Default-deny guardrail around `ctx.cwd`: blocks file/shell calls that escape the workspace, touch `$HOME`, or do machine-wide/destructive things, and tells the model to log the need to `user_request.txt`. Optionally has a model read every shell command first (see below). Not a security boundary. Escape hatch: `RINGFENCE=off`. |
 | `extensions/ask-jev.ts` | Tool `ask_jev`: cheap yes/no, pick-one and rate judgements from the local LM Studio **decision model**, one pass over many files/images. |
 | `extensions/self-propagate.ts` | Agent-authored context self-compaction, **on by default**: effective budget is 65% of the model window (5-tier alerts, 2 grace turns, then a hard tool lock), and the agent writes its own checkpoint summary plus persistent KV working memory instead of losing the thread. Tools `self_compact` / `memory_store` are always active; `goal_set` / `wake_defer` appear only after opt-in. Command `/self-propagate` (bare = help + current state; subcommands `on [here]`, `off`, `reset`, `status`, `budget`, `wake <once|every> <minutes>`, `wake off`, `goal [show|set|clear|reset|here|draft]`, `compact`, `help`, with tab-completion). No goal is created by default — `on here` or `goal set|here|reset` opts in, and the agent can only propose changes via user-approved `goal_set`. The idle watchdog sends **one** self-compact nudge after 45 minutes (only when the prefix is reclaimable); the repeating `wake every` cron is opt-in, so Orca bots keep their own wake events. Writes `.pi/memory/<session>.json` under the session cwd. Architecture in [extensions/self-propagate.md](extensions/self-propagate.md). |
+| `extensions/dynamic-model-picker.ts` | On plain startup, switches to the loaded model with the biggest parameter count across local servers (Unsloth Studio and LM Studio out of the box, plus generic OpenAI-compatible sources). Config `~/.pi/agent/dynamic-model-picker.json`. |
 
-Zero runtime dependencies — all four use only `node:*` plus the host-provided
+Zero runtime dependencies — all five use only `node:*` plus the host-provided
 `@earendil-works/pi-coding-agent` types (declared in `peerDependencies`). Tool schemas
-are plain JSON Schema (what TypeBox emits), so all four also load under bare node.
+are plain JSON Schema (what TypeBox emits), so all five also load under bare node.
 
 ## Install
 
@@ -28,7 +29,7 @@ There are two different things you might want, and they use different settings:
 
 | Want | How |
 |---|---|
-| **Everything** (all four extensions) | `pi install` — no filter in the entry |
+| **Everything** (all five extensions) | `pi install` — no filter in the entry |
 | **Just one extension** | same package, `"extensions"` filter listing only that path |
 
 #### Quick: just one extension, straight from GitHub
@@ -107,6 +108,12 @@ Only `self-propagate`:
 
 ```json
 { "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/self-propagate.ts"] }
+```
+
+Only `dynamic-model-picker`:
+
+```json
+{ "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/dynamic-model-picker.ts"] }
 ```
 
 To list more than one, add more paths (`["extensions/ask-jev.ts", "extensions/self-propagate.ts"]`).
@@ -296,10 +303,42 @@ Env: `JEV_MODEL` (`d1-omni-600m`), `JEV_BASE_URL` (`http://localhost:1234/v1`),
 Needs LM Studio running with a decision model served — `lms load d1-omni-600m` or the app;
 a decision model normally stays resident.
 
+## dynamic-model-picker: startup model selection
+
+On a plain startup, the extension asks each configured server which models are
+loaded and switches pi to the one with the largest parameter count in its id
+(`27b` beats `9b`; version and date numbers such as `V4.1` or `1017` are ignored).
+Ties keep source order, then server order. Resume (`-c`/`-r`) and explicit
+`--model` / `--provider` are left alone; a server that is down, slow or returns
+nothing loaded is skipped, and pi keeps its own startup model. If a loaded model
+is missing from pi's catalog, the provider is re-registered from the server with
+the existing static entries preserved.
+
+Sources default to Unsloth Studio (`http://127.0.0.1:8888/v1`, key taken from
+`models.json`) and LM Studio (`http://127.0.0.1:1234`, or the servers in
+`~/.pi/agent/lmstudio.json`). To override or add sources, create
+`~/.pi/agent/dynamic-model-picker.json` (or point
+`DYNAMIC_MODEL_PICKER_CONFIG` at another path):
+
+```json
+{
+  "sources": [
+    { "type": "unsloth", "provider": "unsloth", "url": "http://127.0.0.1:8888/v1", "token": "$UNSLOTH_API_KEY" },
+    { "type": "lmstudio", "provider": "lmstudio", "url": "http://127.0.0.1:1234" },
+    { "type": "openai", "provider": "my-server", "url": "http://localhost:8000/v1", "token": "$MY_KEY" }
+  ]
+}
+```
+
+`url` may be a string or an ordered list of fallback URLs. Tokens accept `$ENV`
+and `${ENV}` references. The `openai` type is the generic future-facing adapter:
+it reads `/models` and accepts rows with `loaded: true` or
+`status.value === "loaded"`.
+
 ## Test
 
 ```bash
-npm test                    # 6 fast unit suites, no pi, no model
+npm test                    # 7 fast unit suites, no pi, no model
 npm run tune                # ringfence command cuts, against a live LM Studio
 
 # Trying the command guard by hand (print mode, fence + both judges on, critic only):
