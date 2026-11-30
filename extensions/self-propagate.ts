@@ -171,6 +171,20 @@ const GLOBAL_TIMER_KEY = "__pi_self_propagate_timer_v1__";
 const SETTLE_COMPACT_POKE =
   `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents), call \`self_compact\` with continueAfter: false now so the session can be torn down safely; otherwise do nothing.</settle_compact_poke>`;
 
+// `checkpoint <show|apply|dismiss|policy|now>` groups everything about proposed checkpoints.
+// The older top-level words (proposal, apply, dismiss, policy, compact) keep working.
+const CHECKPOINT_ACTIONS: Record<string, string> = {
+  show: "proposal", status: "proposal", apply: "apply", dismiss: "dismiss", drop: "dismiss",
+  policy: "policy", now: "compact", compact: "compact",
+};
+function normalizeCheckpointArgs(parts: string[]): string[] {
+  if (!parts.length || !["checkpoint", "cp"].includes(parts[0].toLowerCase())) return parts;
+  const action = (parts[1] || "show").toLowerCase();
+  const mapped = CHECKPOINT_ACTIONS[action];
+  // An unknown action is passed through as a word no branch handles, so the usage notice fires.
+  return mapped ? [mapped, ...parts.slice(2)] : ["checkpoint-usage"];
+}
+
 export default function selfPropagateExtension(pi: ExtensionAPI) {
   const state: RuntimeState = {
     sessionId: "default",
@@ -1480,7 +1494,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     { value: "budget", description: "Set/show budget ceiling as fraction of model window (0.3–0.95, default 0.65)" },
     { value: "wake", description: "Idle nudge: `once <minutes>` (default 45m: self-compact once per idle streak) or `every <minutes>` (opt-in repeating cron) | `off` (clears deferral)" },
     { value: "settle", description: "Settle-time checkpoint proposal: `on|off|show` (off by default)" },
-    { value: "proposal", description: "Show the checkpoint the model proposed, with the cache numbers to decide on it" },
+    { value: "checkpoint", description: "Checkpoints: `show` (the proposal and cache numbers) | `apply` | `dismiss` | `policy ask|cold|always|show` | `now` (checkpoint and apply at turn end)" },
+    { value: "proposal", description: "Alias of `checkpoint show`" },
     { value: "apply", description: "Apply the proposed checkpoint now" },
     { value: "dismiss", description: "Drop the proposed checkpoint and keep the full context" },
     { value: "policy", description: "When proposals apply: `ask` (you decide, default) | `cold` (apply when the cache has gone cold) | `always` | `show`" },
@@ -1582,6 +1597,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  goal reset         Discard the current goal and re-seed from the branch at the next compaction.",
       "  goal here          Pin the latest user message as the goal.",
       "  goal draft         Ask the agent to propose a new goal; you approve before it lands.",
+      "  checkpoint         Groups the checkpoint controls: show | apply | dismiss | policy | now.",
       "  compact            Ask the agent to checkpoint now and apply it at turn end.",
       "  proposal           Show the proposed checkpoint and the cache numbers for deciding on it.",
       "  apply              Apply the proposed checkpoint now.",
@@ -1613,7 +1629,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("self-propagate", {
     description:
-      "Self-propagation (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /self-propagate help | on [here] | off | reset | status | budget <0.3-0.95> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | compact | proposal | apply | dismiss | policy <ask|cold|always|show>",
+      "Self-propagation (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /self-propagate help | on [here] | off | reset | status | budget <0.3-0.95> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | checkpoint <show|apply|dismiss|policy|now> (older: compact, proposal, apply, dismiss, policy)",
     getArgumentCompletions: (prefix: string) => {
       const lower = prefix.toLowerCase();
       const firstSpace = lower.indexOf(" ");
@@ -1676,7 +1692,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       state.latestCtx = ctx;
       const rawArgs = args || "";
-      const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
+      const parts = normalizeCheckpointArgs(rawArgs.trim().split(/\s+/).filter(Boolean));
       const sub = (parts[0] || "help").toLowerCase();
 
       if (sub === "help" || sub === "h" || sub === "?") {
@@ -2025,6 +2041,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           `Unknown goal action '${parts[1] ?? ""}'. Use: show | set <text> | clear | reset | here | draft`,
           "warning"
         );
+        return;
+      }
+
+      if (sub === "checkpoint-usage") {
+        ctx.ui.notify("Usage: /self-propagate checkpoint <show|apply|dismiss|policy <ask|cold|always|show>|now>", "warning");
         return;
       }
 

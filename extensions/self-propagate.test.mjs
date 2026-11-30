@@ -737,5 +737,23 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   assert.equal(fk.readMemory().budgetRatio, 0.55, "fork before the budget change restores the earlier budget");
 }
 
+// ---- Phase 22: the checkpoint subcommand groups the proposal controls -------------
+{
+  const ck = boot("sess-checkpoint", { tokens: 40000 });
+  await ck.events.session_start({}, ck.ctx);
+  await ck.tools.self_compact.execute("k1", { summary: "via checkpoint", continueAfter: false }, undefined, undefined, ck.ctx);
+  await ck.commands["self-propagate"].handler("checkpoint", ck.ctx);
+  assert.match(notified(ck), /Checkpoint proposed/, "checkpoint alone shows the proposal");
+  await ck.commands["self-propagate"].handler("checkpoint policy cold", ck.ctx);
+  assert.equal(ck.readMemory().policy, "cold", "checkpoint policy sets the policy");
+  await ck.commands["self-propagate"].handler("checkpoint policy always", ck.ctx);
+  await ck.commands["self-propagate"].handler("checkpoint apply", ck.ctx);
+  assert.ok(ck.readMemory().cut, "checkpoint apply cuts");
+  await ck.commands["self-propagate"].handler("checkpoint bogus", ck.ctx);
+  assert.match(notified(ck), /Usage: \/self-propagate checkpoint/, "unknown checkpoint action shows usage");
+  await ck.commands["self-propagate"].handler("checkpoint now", ck.ctx);
+  assert.match(ck.sent.at(-1).msg, /force_compact/, "checkpoint now asks the agent to checkpoint");
+}
+
 console.log("self-propagate: all durability asserts pass");
 process.exit(0);
