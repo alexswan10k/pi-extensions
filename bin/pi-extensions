@@ -66,6 +66,47 @@ const DESCRIPTIONS = {
 };
 const PATH_OF = (n) => `extensions/${n}.ts`;
 
+// ---- the jev CLI, linked onto PATH with the ask-jev extension --------------------
+// The jev command is bin/jev in this package. Installing ask-jev (or all) links it into
+// a bin directory; uninstalling ask-jev removes the link. The link targets the installed
+// checkout when there is one, so `pi update` refreshes the CLI with the extension.
+const JEV_LINK_DIR = process.env.JEV_BIN_DIR || path.join(require("os").homedir(), ".local/bin");
+const JEV_LINK = path.join(JEV_LINK_DIR, "jev");
+const JEV_TARGET_OF = () => {
+  const installed = path.join(INSTALL_DIR, "bin/jev");
+  return fs.existsSync(installed) ? installed : path.join(REPO_ROOT, "bin/jev");
+};
+const isOurJevLink = (p) => {
+  try { return fs.lstatSync(p).isSymbolicLink() && /pi-extensions[\/\\]bin[\/\\]jev$/.test(fs.readlinkSync(p)); }
+  catch { return false; }
+};
+function linkJev() {
+  const target = JEV_TARGET_OF();
+  fs.mkdirSync(JEV_LINK_DIR, { recursive: true });
+  let exists = false;
+  try { fs.lstatSync(JEV_LINK); exists = true; } catch {}
+  if (exists && !isOurJevLink(JEV_LINK)) {
+    console.log(`jev CLI: ${JEV_LINK} already exists and is not ours; left alone`);
+    return;
+  }
+  if (exists) fs.unlinkSync(JEV_LINK);
+  fs.symlinkSync(target, JEV_LINK);
+  const onPath = (process.env.PATH || "").split(":").includes(JEV_LINK_DIR);
+  console.log(`jev CLI: linked ${JEV_LINK} -> ${target}`);
+  if (!onPath) console.log(`jev CLI: ${JEV_LINK_DIR} is not on your PATH; add: export PATH="${JEV_LINK_DIR}:$PATH"`);
+}
+function unlinkJev() {
+  if (isOurJevLink(JEV_LINK)) {
+    fs.unlinkSync(JEV_LINK);
+    console.log(`jev CLI: removed ${JEV_LINK}`);
+  }
+}
+/** The link follows the extension: present while ask-jev loads, gone when it doesn't. */
+function syncJev(enabledNames) {
+  if (enabledNames.includes("ask-jev")) linkJev();
+  else unlinkJev();
+}
+
 function normalizeName(raw) {
   let n = raw.trim().replace(/^\.\//, "").replace(/^extensions\//, "").replace(/\.ts$/, "");
   n = n.toLowerCase();
@@ -203,6 +244,7 @@ function applyAndReport(packages, message) {
   const idx = findEntryIndex(settings.packages);
   const entry = idx >= 0 ? entryOf(settings.packages[idx]) : null;
   const en = entry ? [...enabledSet(entry, NAMES)] : [];
+  syncJev(en);
   console.log(message);
   console.log(`now loads (${SCOPE}): ${en.length ? en.join(", ") : "nothing"}`);
   console.log(`settings: ${SETTINGS} (backup written next to it)`);
@@ -268,6 +310,14 @@ function cmdUninstall(names) {
 switch (cmd) {
   case "list": showList(); break;
   case "install": cmdInstall(nameArgs); break;
+  case "sync": {
+    // Re-apply the jev link to whatever is enabled now, without changing the filter.
+    const settings = readSettings();
+    const idx = findEntryIndex(settings && settings.packages);
+    const entry = idx >= 0 ? entryOf(settings.packages[idx]) : null;
+    syncJev(entry ? [...enabledSet(entry, NAMES)] : []);
+    break;
+  }
   case "uninstall": case "remove": cmdUninstall(nameArgs); break;
   case "help":
     console.log("usage: pi-extensions [-l] [--agent-dir DIR] [list|install|uninstall] [names...]");
@@ -276,6 +326,7 @@ switch (cmd) {
     console.log("  install <name...>       load exactly <name...> (allow-list)");
     console.log("  uninstall <name...>     stop loading <name...>, keep the rest");
     console.log("  uninstall all           remove the package entry entirely");
+    console.log("  sync                    re-link the jev CLI to match what loads (no filter change)");
     console.log("names:", NAMES.join(", "));
     break;
   default:

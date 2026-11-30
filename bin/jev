@@ -1,0 +1,518 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+// jev — the local LM Studio decision model as a Unix filter. It judges; it does not write.
+//
+// Pipes are the interface. Input comes from stdin or from file paths, and results go to
+// stdout one per line, so the usual tools chain on it:
+//   cat notes.md | jev ask "is this a decision record?"
+//   ls src/*.ts | jev ask "does this handle auth?" --paths --min 0.8
+//   find . -name '*.md' -print0 | jev search "rate limiting" -0 --top 5
+//   jev search "self-compaction budget" --history | cut -f1,2
+//
+// Output (stdout): one line per result, tab-separated, value first, so sort/cut/awk work.
+//   ask:    <probability|choice|score><TAB><item>
+//   search: <score><TAB><where><TAB><excerpt>
+//   models: <id><TAB><state><TAB><context><TAB><batch>
+//   config: <key><TAB><value><TAB><from>
+// --json switches any command to NDJSON (one object per line) for jq.
+// Errors and notes go to stderr. Exit: 0 ok, 1 runtime or some items failed, 2 usage.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ext = (f) => import(path.join(here, "..", "extensions", f));
+const askJev = await ext("ask-jev.ts");
+const search = await ext("jev-search.ts");
+const { MODEL, BASE, CONCURRENCY, MAX_CHARS, MAX_FILES, MAX_IMAGE_BYTES, fittedAsk, expandFiles, mapPool, readCapped } = askJev;
+const { branchFromSessionLines, chunkCharsFor, historyUnits, matchQuestion, partition, physicalBatchSize, rankMatches } = search;
+
+const MAX_SEARCH_FILE_BYTES = 2_000_000;
+const MAX_SEARCH_CHUNKS = 3000;
+const IMAGE_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp" };
+
+class UsageError extends Error {}
+
+// ---------- help: each command documents itself, with pipe examples ----------
+
+const OVERVIEW = `jev — a small local decision model, as a Unix filter. It scores and classifies;
+it never writes prose and cannot see this conversation.
+
+Commands:
+  ask      Judge each input: yes/no (probability), pick one option, or rate on levels.
+  search   Rank session history and/or files by how well they match a topic.
+  models   List loaded decision models and the batch size each accepts.
+  config   Show the model, server and settings in effect, and where each comes from.
+
+Examples:
+  cat notes.md | jev ask "is this a decision record?"
+  ls src/*.ts | jev ask "does this handle auth?" --paths --min 0.8
+  jev ask "is this urgent?" --each --top 5 < issues.txt
+  find . -name '*.md' -print0 | jev search "rate limiting" -0 --top 5
+  jev search "self-compaction budget" --history | cut -f1,2
+
+Run "jev <command> --help" for its options. Any command takes --json (NDJSON).
+Global: --model NAME (default $JEV_MODEL or ${MODEL}), --base-url URL (default $JEV_BASE_URL or ${BASE}).`;
+
+const HELP = {
+  ask: `jev ask — judge each input with one question.
+
+Usage:
+  jev ask "<question>" [PATH ...] [--paths | -0] [--each] [--type predicate|choice|score]
+                       [--options a,b,c] [--levels worst,...,best] [--name KEY]
+                       [--min P] [--top N] [--json]
+
+Input (pick one):
+  stdin            the whole of stdin is one item, labelled "-"
+  --each           each line of stdin is an item, labelled by its text
+  --paths          stdin is a list of file paths, one per line (ls, find, git ls-files, ...)
+  -0, --null       as --paths, but NUL-separated (find -print0, git ls-files -z)
+  PATH ...         file paths or globs, given as arguments
+
+Question types (default: predicate, or choice/score if you pass --options/--levels):
+  predicate   yes/no; output is a probability between 0 and 1
+  choice      pick one of --options; output is the pick
+  score       rate on ordered --levels, worst first; output is the score
+
+Filters and ordering:
+  --min P      keep items whose probability is at least P (predicate only)
+  --top N      sort by probability, highest first, and keep N (predicate only)
+
+Output: one line per item, "<value><TAB><item>". Items that fail go to stderr and exit 1.
+Examples:
+  cat notes.md | jev ask "is this a decision record?"
+  ls docs/*.md | jev ask "is this out of date?" --paths --min 0.7 | sort -rn
+  jev ask "bug, feature or question?" --options bug,feature,question --each < issues.txt
+  jev ask "how urgent?" --levels low,medium,high --each < issues.txt --json | jq -r .item`,
+
+  search: `jev search — rank input by how well it matches a topic, and return the best matches.
+
+Usage:
+  jev search "<topic>" [PATH ...] [--paths | -0] [--each] [--history] [--session FILE]
+                       [--top N] [--min P] [--cwd DIR] [--json]
+
+Input (any combination):
+  stdin            the whole of stdin is one item, unless --each
+  --each           each line of stdin is an item
+  --paths, -0      stdin is a list of file paths (newline or NUL-separated)
+  PATH ...         file paths or globs, given as arguments
+  --history        this session's messages (the latest session for --cwd)
+  --session FILE   a specific session file (implies --history)
+
+Each chunk is scored for "is this about <topic>?". Results are sorted by score, highest first.
+  --top N     how many to return (default 10, 1-50)
+  --min P     drop matches below probability P
+
+Output: "<score><TAB><where><TAB><excerpt>". "where" is "turn N user|assistant" for history,
+a path for files, or "line N" for --each. Scores rank matches; they are not verdicts.
+Examples:
+  ls src/*.ts | jev search "session storage" --paths --top 3
+  find docs -name '*.md' -print0 | jev search "rate limiting" -0 --min 0.5
+  jev search "self-compaction" --history --json | jq -r 'select(.where|startswith("turn"))'`,
+
+  models: `jev models — list loaded decision models and the batch size each accepts.
+
+Usage:
+  jev models [--json] [--base-url URL]
+
+A text larger than the model's batch size is refused, so the batch size is what limits chunk size.
+Output: "<id><TAB><state><TAB><context_length><TAB><physical_batch_size>".
+Example: jev models | awk -F'\\t' '$4 >= 1024 {print $1}'`,
+
+  config: `jev config — show the settings in effect and where each one comes from.
+
+Usage:
+  jev config [--model NAME] [--base-url URL] [--json]
+
+Precedence: flag > environment variable > default.
+Environment: JEV_MODEL, JEV_BASE_URL, JEV_CONCURRENCY, JEV_MAX_CHARS, JEV_TIMEOUT_MS.
+Output: "<key><TAB><value><TAB><from>".`,
+};
+
+// ---------- argument parsing ----------
+
+function parse(argv) {
+  const o = {
+    pos: [], json: false, each: false, paths: false, nul: false, history: false, session: null,
+    top: null, min: null, type: null, options: null, levels: null, name: null, cwd: null,
+    model: null, base: null, help: false,
+  };
+  let literal = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (literal) { o.pos.push(a); continue; }
+    const val = () => {
+      if (i + 1 >= argv.length) throw new UsageError(`${a} needs a value`);
+      return argv[++i];
+    };
+    switch (a) {
+      case "--": literal = true; break;
+      case "-h": case "--help": o.help = true; break;
+      case "--json": o.json = true; break;
+      case "--each": o.each = true; break;
+      case "--paths": o.paths = true; break;
+      case "-0": case "--null": o.paths = true; o.nul = true; break;
+      case "--history": o.history = true; break;
+      case "--session": o.session = val(); o.history = true; break;
+      case "--top": o.top = intArg(a, val(), 1, 100000); break;
+      case "--min": o.min = numArg(a, val(), 0, 1); break;
+      case "--type": o.type = val(); break;
+      case "--options": o.options = csv(val()); break;
+      case "--levels": o.levels = csv(val()); break;
+      case "--name": o.name = val(); break;
+      case "--cwd": o.cwd = val(); break;
+      case "--model": o.model = val(); break;
+      case "--base-url": o.base = val(); break;
+      default:
+        if (a.startsWith("-") && a !== "-") throw new UsageError(`unknown option ${a} (see --help)`);
+        o.pos.push(a);
+    }
+  }
+  return o;
+}
+
+function intArg(flag, v, lo, hi) {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < lo || n > hi) throw new UsageError(`${flag} needs a whole number from ${lo} to ${hi}`);
+  return n;
+}
+function numArg(flag, v, lo, hi) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < lo || n > hi) throw new UsageError(`${flag} needs a number from ${lo} to ${hi}`);
+  return n;
+}
+const csv = (v) => v.split(",").map((s) => s.trim()).filter(Boolean);
+
+function settings(o) {
+  const model = o.model ?? process.env.JEV_MODEL ?? MODEL;
+  const base = (o.base ?? process.env.JEV_BASE_URL ?? BASE).replace(/\/$/, "");
+  return {
+    model, base,
+    modelFrom: o.model ? "flag" : process.env.JEV_MODEL ? "env" : "default",
+    baseFrom: o.base ? "flag" : process.env.JEV_BASE_URL ? "env" : "default",
+  };
+}
+
+// ---------- input ----------
+
+/** Stdin as text, or null when there is no pipe (a terminal). */
+function readStdin() {
+  if (process.stdin.isTTY) return null;
+  try {
+    return fs.readFileSync(0);
+  } catch {
+    return null;
+  }
+}
+
+/** The image type of some bytes, by magic number; null for anything else. */
+function sniffImage(buf) {
+  const head = buf.subarray(0, 12);
+  if (head.length >= 8 && head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return "image/jpeg";
+  const ascii = head.toString("latin1");
+  if (ascii.startsWith("GIF87a") || ascii.startsWith("GIF89a")) return "image/gif";
+  if (ascii.startsWith("RIFF") && ascii.slice(8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+/** Image bytes as a data URL, refused over the same cap the pi tool uses. */
+function imageItem(label, mime, data) {
+  if (data.length > MAX_IMAGE_BYTES) throw new UsageError(`${label}: image is ${(data.length / 1e6).toFixed(1)} MB, over the ${MAX_IMAGE_BYTES / 1e6} MB cap`);
+  return { label, mime, data };
+}
+
+/**
+ * Gather what a command was given: stdin text (whole or per line), stdin paths
+ * (--paths / -0), and path arguments. Returns absolute files and text items.
+ */
+function collect(o, positional, cwd, { textAllowed }) {
+  const needStdin = o.paths || (positional.length === 0 && !o.history);
+  const texts = [];
+  const images = [];
+  let files = [];
+  const rejected = [];
+  if (needStdin) {
+    const buf = readStdin();
+    const raw = buf === null ? null : buf.toString("utf8");
+    const mime = buf !== null && !o.paths ? sniffImage(buf) : null;
+    if (buf === null) {
+      if (!o.history) throw new UsageError("no input: pipe text or paths on stdin, or pass PATH arguments");
+    } else if (mime) {
+      images.push(imageItem("-", mime, buf));
+    } else if (o.paths) {
+      const list = (o.nul ? raw.split("\0") : raw.split("\n")).map((s) => s.replace(/\r$/, "")).filter((s) => s.trim());
+      const got = expandFiles(list, cwd);
+      files.push(...got.files);
+      rejected.push(...got.rejected);
+    } else if (textAllowed) {
+      if (o.each) {
+        raw.split("\n").forEach((line, i) => {
+          if (line.trim()) texts.push({ label: line.replace(/\r$/, ""), line: i + 1, text: line.replace(/\r$/, "") });
+        });
+      } else if (raw.trim()) {
+        texts.push({ label: "-", text: raw });
+      }
+    }
+  }
+  if (positional.length) {
+    const got = expandFiles(positional, cwd);
+    files.push(...got.files);
+    rejected.push(...got.rejected);
+  }
+  files = [...new Set(files)];
+  return { files, texts, images, rejected };
+}
+
+const rel = (file, cwd) => path.relative(cwd, file) || file;
+const oneLine = (s) => String(s).replace(/\s+/g, " ").trim();
+
+function emit(lines) {
+  if (!lines.length) return;
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+// ---------- ask ----------
+
+function buildQuestion(o, text) {
+  const name = o.name || "answer";
+  if (!/^[A-Za-z][\w.-]{0,63}$/.test(name)) throw new UsageError(`--name ${JSON.stringify(name)} must be a short identifier`);
+  const type = o.type || (o.options ? "choice" : o.levels ? "score" : "predicate");
+  if (!["predicate", "choice", "score"].includes(type)) throw new UsageError("--type must be predicate, choice or score");
+  if (type === "choice" && (!o.options || o.options.length < 2)) throw new UsageError("choice needs --options with at least 2 values");
+  if (type === "score" && (!o.levels || o.levels.length < 2)) throw new UsageError("score needs --levels with at least 2 values");
+  return {
+    name, type, instructions: text,
+    ...(type === "choice" ? { options: o.options } : {}),
+    ...(type === "score" ? { levels: o.levels } : {}),
+  };
+}
+
+const valueOf = (a) =>
+  a.type === "predicate" ? a.probability.toFixed(4) : a.type === "choice" ? String(a.choice) : Number(a.score).toFixed(4);
+
+async function cmdAsk(o, pos) {
+  const [question, ...rest] = pos;
+  if (!question) throw new UsageError('ask needs a question, e.g. jev ask "is this urgent?" < issue.txt');
+  const q = buildQuestion(o, question);
+  if (o.min !== null && q.type !== "predicate") throw new UsageError("--min applies to predicate questions");
+  if (o.top !== null && q.type !== "predicate") throw new UsageError("--top applies to predicate questions");
+  const s = settings(o);
+  const cwd = path.resolve(o.cwd || process.cwd());
+  const { files, texts, images, rejected } = collect(o, rest, cwd, { textAllowed: true });
+  for (const r of rejected) console.error(`jev: rejected ${r}`);
+  if (files.length > MAX_FILES) throw new UsageError(`${files.length} files matched, narrow the glob (${MAX_FILES} max)`);
+
+  const items = [
+    ...texts.map((t) => ({ label: t.label, text: t.text })),
+    ...images.map((im) => ({ label: im.label, image: im })),
+    ...files.map((f) => ({ label: rel(f, cwd), file: f })),
+  ];
+  if (!items.length) throw new UsageError("nothing to judge: stdin was empty and no paths matched");
+
+  const records = await mapPool(items, CONCURRENCY, async (item) => {
+    try {
+      if (item.image) {
+        const r = await fittedAsk("", [`data:${item.image.mime};base64,${item.image.data.toString("base64")}`], [q], undefined, s.model, s.base);
+        return { item: item.label, model: s.model, ...r };
+      }
+      const mime = item.file && IMAGE_MIME[path.extname(item.file).toLowerCase()];
+      if (mime) {
+        const im = imageItem(item.label, mime, fs.readFileSync(item.file));
+        const r = await fittedAsk("", [`data:${im.mime};base64,${im.data.toString("base64")}`], [q], undefined, s.model, s.base);
+        return { item: item.label, model: s.model, ...r };
+      }
+      if (item.file) {
+        const capped = readCapped(item.file, MAX_CHARS);
+        const r = await fittedAsk(capped.text, undefined, [q], undefined, s.model, s.base);
+        return { item: item.label, model: s.model, ...r, ...(capped.truncated ? { read_capped: MAX_CHARS } : {}) };
+      }
+      const r = await fittedAsk(item.text, undefined, [q], undefined, s.model, s.base);
+      return { item: item.label, model: s.model, ...r };
+    } catch (err) {
+      return { item: item.label, error: String(err?.message || err) };
+    }
+  });
+
+  let failed = 0;
+  let ok = [];
+  for (const rec of records) {
+    if (rec.error) {
+      failed++;
+      console.error(`jev: ${rec.item}: ${rec.error}`);
+    } else ok.push(rec);
+  }
+  const answerOf = (rec) => rec.answers.answer;
+  if (q.type === "predicate") {
+    if (o.min !== null) ok = ok.filter((rec) => answerOf(rec).probability >= o.min);
+    if (o.top !== null) ok = [...ok].sort((a, b) => answerOf(b).probability - answerOf(a).probability).slice(0, o.top);
+  }
+  if (o.json) emit(ok.map((rec) => JSON.stringify({ item: rec.item, ...rec.answers.answer, ...(rec.truncated ? { truncated: true } : {}), ...(rec.read_capped ? { read_capped: rec.read_capped } : {}) })));
+  else emit(ok.map((rec) => `${valueOf(answerOf(rec))}\t${rec.item}`));
+  return failed ? 1 : 0;
+}
+
+// ---------- search ----------
+
+/** The latest session for a working directory, as pi names them. */
+function sessionFor(cwd, which) {
+  if (which && which !== "latest") return path.resolve(which);
+  const agentDir = process.env.PI_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  const folder = "--" + cwd.replace(/^\//, "").replace(/\//g, "-") + "--";
+  const dir = path.join(agentDir, "sessions", folder);
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort() : [];
+  if (!files.length) throw new UsageError(`no session found for ${cwd} (looked in ${dir}); use --session FILE`);
+  return path.join(dir, files.at(-1));
+}
+
+async function cmdSearch(o, pos) {
+  const [topic, ...rest] = pos;
+  if (!topic) throw new UsageError('search needs a topic, e.g. jev search "rate limiting" --paths < files.txt');
+  const s = settings(o);
+  const cwd = path.resolve(o.cwd || process.cwd());
+  const top = o.top ?? 10;
+  const units = [];
+  const imageItems = [];
+  const skipped = [];
+
+  if (o.history) {
+    const file = sessionFor(cwd, o.session || "latest");
+    units.push(...historyUnits(branchFromSessionLines(fs.readFileSync(file, "utf8").split("\n"))));
+  }
+  const { files, texts, images, rejected } = collect(o, rest, cwd, { textAllowed: true });
+  skipped.push(...rejected);
+  for (const t of texts) units.push({ source: "stdin", label: t.line ? `line ${t.line}` : t.label, text: t.text });
+  imageItems.push(...images);
+  for (const file of files) {
+    const label = rel(file, cwd);
+    const mime = IMAGE_MIME[path.extname(file).toLowerCase()];
+    if (mime) {
+      if (fs.statSync(file).size > MAX_IMAGE_BYTES) {
+        skipped.push(`${label}: image over ${MAX_IMAGE_BYTES / 1e6} MB`);
+        continue;
+      }
+      imageItems.push(imageItem(label, mime, fs.readFileSync(file)));
+      continue;
+    }
+    if (fs.statSync(file).size > MAX_SEARCH_FILE_BYTES) {
+      skipped.push(`${label}: over ${MAX_SEARCH_FILE_BYTES / 1e6} MB`);
+      continue;
+    }
+    const buf = fs.readFileSync(file);
+    if (buf.subarray(0, 8000).includes(0)) {
+      skipped.push(`${label}: binary`);
+      continue;
+    }
+    units.push({ source: "file", label, text: buf.toString("utf8") });
+  }
+  for (const note of skipped) console.error(`jev: skipped ${note}`);
+  if (!units.length && !imageItems.length) throw new UsageError("nothing to search: give stdin, --paths, PATH arguments or --history");
+
+  const question = matchQuestion(topic);
+  const batch = await physicalBatchSize(s.base, s.model);
+  const maxChars = chunkCharsFor(batch, question.instructions);
+  const chunks = partition(units, maxChars);
+  if (chunks.length > MAX_SEARCH_CHUNKS) throw new UsageError(`${chunks.length} chunks, narrow the search (${MAX_SEARCH_CHUNKS} max)`);
+
+  const scored = await mapPool(chunks, CONCURRENCY, async (chunk) => {
+    try {
+      const r = await fittedAsk(chunk.text, undefined, [{ ...question }], undefined, s.model, s.base);
+      return { ...chunk, probability: Number(r.answers.match?.probability ?? 0) };
+    } catch (err) {
+      console.error(`jev: ${chunk.where}: ${String(err?.message || err)}`);
+      return { ...chunk, probability: -1 };
+    }
+  });
+  const imageScored = await mapPool(imageItems, CONCURRENCY, async (im) => {
+    try {
+      const r = await fittedAsk("", [`data:${im.mime};base64,${im.data.toString("base64")}`], [{ ...question }], undefined, s.model, s.base);
+      return { source: "file", where: im.label, text: "[image]", probability: Number(r.answers.match?.probability ?? 0) };
+    } catch (err) {
+      console.error(`jev: ${im.label}: ${String(err?.message || err)}`);
+      return { source: "file", where: im.label, text: "[image]", probability: -1 };
+    }
+  });
+  const everything = [...scored, ...imageScored];
+  const ok = everything.filter((r) => r.probability >= 0);
+  let matches = rankMatches(ok, Math.max(top, ok.length));
+  if (o.min !== null) matches = matches.filter((m) => m.probability >= o.min);
+  matches = matches.slice(0, top);
+
+  if (o.json) emit(matches.map((m) => JSON.stringify({ score: m.probability, source: m.source, where: m.where, excerpt: m.excerpt })));
+  else emit(matches.map((m) => `${m.probability.toFixed(4)}\t${m.where}\t${oneLine(m.excerpt)}`));
+  return everything.length && ok.length < everything.length ? 1 : 0;
+}
+
+// ---------- models and config ----------
+
+async function cmdModels(o) {
+  const s = settings(o);
+  const root = s.base.replace(/\/v1$/, "");
+  const res = await fetch(`${root}/api/v0/models`, { signal: AbortSignal.timeout(5000) });
+  const list = ((await res.json()).data || []).filter((m) => m.type === "decision");
+  const rows = [];
+  for (const m of list) {
+    rows.push({
+      id: m.id,
+      state: m.state,
+      context_length: m.loaded_context_length ?? m.max_context_length,
+      physical_batch_size: await physicalBatchSize(s.base, m.id),
+    });
+  }
+  if (o.json) emit(rows.map((r) => JSON.stringify(r)));
+  else emit(rows.map((r) => [r.id, r.state, r.context_length, r.physical_batch_size].join("\t")));
+  return 0;
+}
+
+async function cmdConfig(o) {
+  const s = settings(o);
+  const rows = [
+    { key: "model", value: s.model, from: s.modelFrom },
+    { key: "base_url", value: s.base, from: s.baseFrom },
+    { key: "concurrency", value: CONCURRENCY, from: process.env.JEV_CONCURRENCY ? "env" : "default" },
+    { key: "max_chars", value: MAX_CHARS, from: process.env.JEV_MAX_CHARS ? "env" : "default" },
+  ];
+  if (o.json) emit(rows.map((r) => JSON.stringify(r)));
+  else emit(rows.map((r) => [r.key, r.value, r.from].join("\t")));
+  return 0;
+}
+
+// ---------- dispatch ----------
+
+const COMMANDS = { ask: cmdAsk, search: cmdSearch, models: cmdModels, config: cmdConfig };
+
+async function main(argv) {
+  if (!argv.length || argv[0] === "help" || argv[0] === "-h" || argv[0] === "--help") {
+    const topic = argv[1];
+    process.stdout.write((HELP[topic] || OVERVIEW) + "\n");
+    return 0;
+  }
+  const [cmd, ...rest] = argv;
+  if (!COMMANDS[cmd]) throw new UsageError(`unknown command "${cmd}". Commands: ${Object.keys(COMMANDS).join(", ")} (run "jev" for an overview)`);
+  const o = parse(rest);
+  if (o.help) {
+    process.stdout.write(HELP[cmd] + "\n");
+    return 0;
+  }
+  return COMMANDS[cmd](o, o.pos);
+}
+
+// A reader that stops early (`| head -1`) must end jev quietly, not with EPIPE noise.
+process.stdout.on("error", (err) => {
+  if (err.code === "EPIPE") process.exit(0);
+  throw err;
+});
+
+main(process.argv.slice(2)).then(
+  (code) => { process.exitCode = code ?? 0; },
+  (err) => {
+    if (err instanceof UsageError) {
+      console.error(`jev: ${err.message}`);
+      process.exitCode = 2;
+    } else {
+      console.error(`jev: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  },
+);

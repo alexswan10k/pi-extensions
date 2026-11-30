@@ -28,14 +28,19 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { checkPath } from "./ringfence.ts";
+import { chunkCharsFor, historyUnits, matchQuestion, partition, physicalBatchSize, rankMatches, type Scored, type Unit } from "./jev-search.ts";
 
-const MODEL = process.env.JEV_MODEL || "d1-omni-600m";
-const BASE = (process.env.JEV_BASE_URL || "http://localhost:1234/v1").replace(/\/$/, "");
-const CONCURRENCY = Math.max(1, Number(process.env.JEV_CONCURRENCY) || 4);
-const MAX_CHARS = Math.max(512, Number(process.env.JEV_MAX_CHARS) || 24_000);
+// Defaults for the pi tools and the jev CLI. The CLI passes its own model/base per call,
+// so jev can run on different models from the session's.
+export const MODEL = process.env.JEV_MODEL || "d1-2b";
+export const BASE = (process.env.JEV_BASE_URL || "http://localhost:1234/v1").replace(/\/$/, "");
+export const CONCURRENCY = Math.max(1, Number(process.env.JEV_CONCURRENCY) || 4);
+export const MAX_CHARS = Math.max(512, Number(process.env.JEV_MAX_CHARS) || 24_000);
 const TIMEOUT_MS = Math.max(1000, Number(process.env.JEV_TIMEOUT_MS) || 30_000);
-const MAX_FILES = 200; // shortcut: fixed cap, raise it if a real glob needs more
-const MAX_IMAGE_BYTES = 8_000_000;
+export const MAX_FILES = 200; // shortcut: fixed cap, raise it if a real glob needs more
+export const MAX_IMAGE_BYTES = 8_000_000;
+const MAX_SEARCH_FILE_BYTES = 2_000_000; // semantic_search reads whole text files, so cap each one
+const MAX_SEARCH_CHUNKS = 3000; // ~ a few minutes at CONCURRENCY 4 on a fast decision model
 
 const MIME: Record<string, string> = {
 	".png": "image/png",
@@ -108,8 +113,8 @@ export function toAnswers(answers: any[]) {
 }
 
 /** One decisions request. Throws with a message the session model can act on. */
-export async function decide(input: string, images: string[] | undefined, questions: Question[], signal?: AbortSignal, model = MODEL) {
-	const res = await fetch(`${BASE}/decisions`, {
+export async function decide(input: string, images: string[] | undefined, questions: Question[], signal?: AbortSignal, model = MODEL, base = BASE) {
+	const res = await fetch(`${base}/decisions`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ model, input, ...(images?.length ? { images } : {}), questions: toWire(questions) }),
@@ -135,14 +140,14 @@ export async function decide(input: string, images: string[] | undefined, questi
  * 500 that names the cap, so the first refusal teaches us the limit; we then cut and
  * retry, halving if the questions' own tokens still push us over.
  */
-export async function fittedAsk(material: string, images: string[] | undefined, questions: Question[], signal?: AbortSignal, model = MODEL) {
+export async function fittedAsk(material: string, images: string[] | undefined, questions: Question[], signal?: AbortSignal, model = MODEL, base = BASE) {
 	for (let attempt = 0; ; attempt++) {
 		const fit = fitChars.get(model) || 0;
 		// First try the whole thing (or last known fit); after a refusal, back off by halves.
 		const budget = fit ? Math.max(120, Math.floor(fit / 2 ** Math.max(0, attempt - 1))) : material.length;
 		const input = images?.length ? "" : material.slice(0, budget);
 		try {
-			const payload = await decide(input, images, questions, signal, model);
+			const payload = await decide(input, images, questions, signal, model, base);
 			return images?.length
 				? { answers: toAnswers(payload.answers), truncated: false }
 				: { answers: toAnswers(payload.answers), judged_chars: input.length, truncated: input.length < material.length };
@@ -192,7 +197,14 @@ export function expandFiles(patterns: string[], root: string) {
 		}
 		for (const h of hits) {
 			try {
-				if (fs.statSync(h).isFile()) files.push(h);
+				if (!fs.statSync(h).isFile()) continue;
+				// A glob can match a symlink that points outside the root: judge where the bytes really are.
+				const escape = checkPath(fs.realpathSync(h), fs.realpathSync(root));
+				if (escape) {
+					rejected.push(`${p}: ${h} is a link out of the workspace (${escape})`);
+					continue;
+				}
+				files.push(h);
 			} catch {
 				/* vanished between listing and stat */
 			}
@@ -218,6 +230,9 @@ export async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => 
 }
 
 export default function (pi: ExtensionAPI) {
+	// The jev CLI (bin/jev) is the interface. These pi tools put their schemas in every
+	// turn's context, so they register only when asked for: JEV_PI_TOOLS=1.
+	if (process.env.JEV_PI_TOOLS !== "1") return;
 	pi.registerTool({
 		name: "ask_jev",
 		description:
@@ -226,7 +241,7 @@ export default function (pi: ExtensionAPI) {
 			"It cannot see this conversation or a codebase, so pass everything it needs: `input` for text, or `files` (paths/globs) to ask the same questions once per file — the tool reads them, so file contents never enter your context. Images are scored too. " +
 			"Use for bulk judgement a strong model would waste tokens on: per-file classification, triage, secret/PII screening, sorting files by topic. Ask 2-3 questions per call instead of making 3 calls. " +
 			"Only the first ~1.5k characters of each text file are scored unless LM Studio's eval_batch_size is raised; the result says how much it judged and whether it truncated. " +
-			"Needs LM Studio serving a decision model (JEV_MODEL, default d1-omni-600m).",
+			"Needs LM Studio serving a decision model (JEV_MODEL, default d1-2b).",
 		parameters: {
 			type: "object",
 			properties: {
@@ -299,6 +314,93 @@ export default function (pi: ExtensionAPI) {
 			});
 			const failed = results.filter((r: any) => r.error).length;
 			return text(JSON.stringify({ model: MODEL, asked: results.length - failed, failed, rejected, ms: Date.now() - t0, results }, null, 2));
+		},
+	});
+
+	pi.registerTool({
+		name: "semantic_search",
+		description:
+			"Semantic search over this session's history, the workspace files, or both. The material is split into chunks sized to the decision model's batch, each chunk is scored by the local decision model for how well it matches `query`, and the top matches come back with where they are (turn number or file) and an excerpt. " +
+			"Use it to find where a concept was discussed or where a topic lives in files when the exact words are unknown; read the returned excerpts, then ask for more context if needed. Scores are a ranking, not a verdict.",
+		parameters: {
+			type: "object",
+			properties: {
+				query: { type: "string", description: "The topic or concept to find, in plain words." },
+				source: { type: "string", enum: ["history", "files", "both"], description: "history = this session's messages; files = files matched by `files`; both = all. Default: history, or files if `files` is given." },
+				files: { type: "array", items: { type: "string" }, description: "Workspace-relative paths and/or globs, used when source includes files." },
+				top: { type: "number", description: "How many matches to return (1-50, default 10)." },
+			},
+			required: ["query"],
+		} as any,
+		execute: async (_id: string, { query, source, files, top }: any, signal?: AbortSignal, _u?: any, ctx?: any) => {
+			const root = path.resolve(ctx?.cwd || process.cwd());
+			const out = (t: string) => ({ content: [{ type: "text", text: t }] });
+			const q = String(query || "").trim();
+			if (!q) return out('semantic_search: pass "query"');
+			const mode = source || (files?.length ? "files" : "history");
+			if (!["history", "files", "both"].includes(mode)) return out(`semantic_search: unknown source "${mode}"`);
+			const topN = Math.min(50, Math.max(1, Math.floor(Number(top) || 10)));
+
+			const units: Unit[] = [];
+			const skipped: string[] = [];
+			if (mode === "history" || mode === "both") {
+				units.push(...historyUnits(ctx?.sessionManager?.getBranch?.() ?? []));
+			}
+			if (mode === "files" || mode === "both") {
+				if (!files?.length) return out('semantic_search: source includes files, so pass "files" (paths/globs)');
+				const { files: list, rejected } = expandFiles(files.map(String), root);
+				skipped.push(...rejected);
+				if (list.length > MAX_FILES) return out(JSON.stringify({ error: `${list.length} files matched, narrow the glob (${MAX_FILES} max)` }));
+				for (const file of list) {
+					const rel = path.relative(root, file) || file;
+					const size = fs.statSync(file).size;
+					if (size > MAX_SEARCH_FILE_BYTES) {
+						skipped.push(`${rel}: over ${MAX_SEARCH_FILE_BYTES / 1e6} MB`);
+						continue;
+					}
+					const buf = fs.readFileSync(file);
+					if (buf.subarray(0, 8000).includes(0)) {
+						skipped.push(`${rel}: binary`);
+						continue;
+					}
+					units.push({ source: "file", label: rel, text: buf.toString("utf8") });
+				}
+			}
+			if (!units.length) return out(JSON.stringify({ error: "nothing to search", skipped }));
+
+			const question = matchQuestion(q);
+			const batch = await physicalBatchSize(BASE, MODEL);
+			const maxChars = chunkCharsFor(batch, question.instructions);
+			const chunks = partition(units, maxChars);
+			if (chunks.length > MAX_SEARCH_CHUNKS)
+				return out(JSON.stringify({ error: `${chunks.length} chunks, narrow the search (${MAX_SEARCH_CHUNKS} max)`, skipped }));
+
+			const t0 = Date.now();
+			const results = await mapPool(chunks, CONCURRENCY, async (chunk) => {
+				try {
+					const r = await fittedAsk(chunk.text, undefined, [question], signal);
+					return { ...chunk, probability: Number(r.answers.match?.probability ?? 0) } as Scored;
+				} catch (err: any) {
+					return { ...chunk, probability: -1, error: String(err?.message || err) } as Scored & { error: string };
+				}
+			});
+			const ok = results.filter((r) => r.probability >= 0);
+			return out(
+				JSON.stringify(
+					{
+						model: MODEL,
+						physical_batch_size: batch,
+						chunk_chars: maxChars,
+						chunks: chunks.length,
+						failed: results.length - ok.length,
+						ms: Date.now() - t0,
+						skipped,
+						top: rankMatches(ok, topN),
+					},
+					null,
+					2,
+				),
+			);
 		},
 	});
 }

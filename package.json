@@ -22,7 +22,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "test": "node extensions/ringfence.test.mjs && node extensions/ringfence.jev.test.mjs && node extensions/ask-jev.test.mjs && node extensions/workspace-swarm.test.mjs && node extensions/workspace-swarm.wake.test.mjs && node extensions/workspace-swarm.failover.test.mjs && node extensions/self-propagate.test.mjs && node extensions/dynamic-model-picker.test.mjs",
+    "test": "node extensions/ringfence.test.mjs && node extensions/ringfence.jev.test.mjs && node extensions/ask-jev.test.mjs && node extensions/jev-search.test.mjs && node extensions/jev-cli.test.mjs && node extensions/workspace-swarm.test.mjs && node extensions/workspace-swarm.wake.test.mjs && node extensions/workspace-swarm.failover.test.mjs && node extensions/self-propagate.test.mjs && node extensions/dynamic-model-picker.test.mjs",
     "tune": "node extensions/ringfence.jev.tune.mjs"
   }
 }

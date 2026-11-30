@@ -49,7 +49,7 @@ const srv = http.createServer((req, res) => {
 		// LM Studio rejects anything that is not a decision model — and silently
 		// substitutes the chat default on /chat/completions, which is why we do not
 		// use that endpoint at all.
-		if (p.model !== "d1-omni-600m") return fail(400, `Invalid model identifier "${p.model}".`);
+		if (p.model !== "d1-2b") return fail(400, `Invalid model identifier "${p.model}".`);
 		if (p.input.includes("TRIGGER-IDENTITY")) {
 			res.writeHead(200, { "content-type": "application/json" });
 			return res.end(JSON.stringify({ model: "qwen3.8-flash-next", answers: [] }));
@@ -57,7 +57,7 @@ const srv = http.createServer((req, res) => {
 		// The batch refusal we get for real from a 512-token instance.
 		if (p.input.includes("TRIGGER-BATCH") && p.input.length > 1500) {
 			batchRefusals++;
-			return fail(500, `d1-omni-600m: input (${Math.round(p.input.length / 4)} tokens) is too large to process. increase the physical batch size (current batch size: 512)`);
+			return fail(500, `d1-2b: input (${Math.round(p.input.length / 4)} tokens) is too large to process. increase the physical batch size (current batch size: 512)`);
 		}
 		res.writeHead(200, { "content-type": "application/json" });
 		res.end(JSON.stringify(answerFor(p)));
@@ -68,6 +68,7 @@ process.env.JEV_BASE_URL = `http://127.0.0.1:${srv.address().port}/v1`;
 
 const mod = await import("./ask-jev.ts");
 const tools = {};
+process.env.JEV_PI_TOOLS = "1"; // the pi tools are opt-in; this file tests them
 mod.default({ on: () => {}, registerTool: (t) => (tools[t.name] = t), registerCommand: () => {}, sendUserMessage: () => {} });
 const tool = tools.ask_jev;
 const raw = async (params) => (await tool.execute("c1", params, undefined, undefined, { cwd: dir })).content[0].text;
@@ -98,7 +99,7 @@ const one = await run({
 	],
 	input: "function f() { return 1 }",
 });
-assert.equal(one.model, "d1-omni-600m", "names the decision model it used");
+assert.equal(one.model, "d1-2b", "names the decision model it used");
 const wire = seen.at(-1).questions;
 assert.deepEqual(wire[0], { type: "predicate", name: "logged", instructions: "Does this file log its errors?" }, "predicate carries nothing else");
 assert.deepEqual(wire[1].choices, [{ value: "source" }, { value: "test" }, { value: "docs" }], "choice options go as {value}, not {label}");
@@ -148,7 +149,7 @@ assert.equal(img.asked, 1);
 fs.writeFileSync(path.join(dir, "wrong-model.ts"), "TRIGGER-IDENTITY\nexport const x = 1;");
 const wrong = await run({ questions: PRED, files: ["wrong-model.ts"] });
 assert.equal(wrong.failed, 1, "a substituted model is a failure, not an answer");
-assert.match(wrong.results[0].error, /answered by "qwen3\.8-flash-next", not "d1-omni-600m"/, "a substituted model fails loudly");
+assert.match(wrong.results[0].error, /answered by "qwen3\.8-flash-next", not "d1-2b"/, "a substituted model fails loudly");
 
 // A too-large input teaches us the instance's batch size, then fits itself to it.
 fs.writeFileSync(path.join(dir, "huge.ts"), `TRIGGER-BATCH\n${"y".repeat(5000)}`);
