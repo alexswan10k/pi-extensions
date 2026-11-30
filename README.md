@@ -10,7 +10,7 @@ Lambdasafe's Pi extensions, version-controlled here and installed as an ordinary
 | `extensions/ringfence.ts` | Default-deny guardrail around `ctx.cwd`: blocks file/shell calls that escape the workspace, touch `$HOME`, or do machine-wide/destructive things, and tells the model to log the need to `user_request.txt`. Optionally has a model read every shell command first (see below). Not a security boundary. Escape hatch: `RINGFENCE=off`. |
 | `extensions/ask-jev.ts` | Tool `ask_jev`: cheap yes/no, pick-one and rate judgements from the local LM Studio **decision model**, one pass over many files/images. |
 | `extensions/self-propagate.ts` | Agent-authored context self-compaction, **on by default**: effective budget is 65% of the model window (5-tier alerts, 2 grace turns, then a hard tool lock), and the agent writes its own checkpoint summary plus persistent KV working memory instead of losing the thread. Tools `self_compact` / `memory_store` are always active; `goal_set` / `wake_defer` appear only after opt-in. Command `/self-propagate` (bare = help + current state; subcommands `on [here]`, `off`, `reset`, `status`, `budget`, `wake <once|every> <minutes>`, `wake off`, `goal [show|set|clear|reset|here|draft]`, `compact`, `help`, with tab-completion). No goal is created by default — `on here` or `goal set|here|reset` opts in, and the agent can only propose changes via user-approved `goal_set`. The idle watchdog sends **one** self-compact nudge after 45 minutes (only when the prefix is reclaimable); the repeating `wake every` cron is opt-in, so Orca bots keep their own wake events. Writes `.pi/memory/<session>.json` under the session cwd. Architecture in [extensions/self-propagate.md](extensions/self-propagate.md). |
-| `extensions/dynamic-model-picker.ts` | On plain startup, switches to the loaded model with the biggest parameter count across local servers (Unsloth Studio and LM Studio out of the box, plus generic OpenAI-compatible sources). Config `~/.pi/agent/dynamic-model-picker.json`. |
+| `extensions/dynamic-model-picker.ts` | On plain startup, switches to the loaded model with the biggest parameter count across local servers (Unsloth Studio and LM Studio out of the box, plus generic OpenAI-compatible sources). Also registers `dynamic/auto`, a virtual model that re-runs the selection on every request. Config `~/.pi/agent/dynamic-model-picker.json`. |
 
 Zero runtime dependencies — all five use only `node:*` plus the host-provided
 `@earendil-works/pi-coding-agent` types (declared in `peerDependencies`). Tool schemas
@@ -334,6 +334,17 @@ Sources default to Unsloth Studio (`http://127.0.0.1:8888/v1`, key taken from
 and `${ENV}` references. The `openai` type is the generic future-facing adapter:
 it reads `/models` and accepts rows with `loaded: true` or
 `status.value === "loaded"`.
+
+### Always-on routing: `dynamic/auto`
+
+Select `/model dynamic/auto` (or set `"defaultModel": "dynamic/auto"`) to keep
+the selection live: the virtual model routes each request to a physical loaded
+model, so the startup switch is skipped while it is selected. Routes run on user
+turns and direct requests (e.g. compaction summaries), with a five-second
+discovery cache. A model that already answered is kept when it is still loaded —
+cache beats a slightly bigger model — and tool follow-ups (`continuation`) and
+retries stay on the model that handled the turn. If nothing is loaded, it falls
+back to the previous model or the first physical model in pi's catalog.
 
 ## Test
 

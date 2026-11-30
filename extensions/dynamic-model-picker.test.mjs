@@ -140,6 +140,7 @@ const originalFetch = globalThis.fetch;
 globalThis.fetch = live.fetchImpl;
 try {
 	let handler;
+	let virtual;
 	const setCalls = [];
 	const registered = new Map();
 	const registryModels = [
@@ -148,6 +149,7 @@ try {
 	];
 	const pi = {
 		on: (name, fn) => { if (name === "session_start") handler = fn; },
+		registerVirtualModel: (definition) => { virtual = definition; },
 		setModel: async (model) => { setCalls.push(model.id); return true; },
 		registerProvider: (name, config) => {
 			registered.set(name, config);
@@ -167,6 +169,8 @@ try {
 	};
 	mod.default(pi);
 	assert.ok(handler, "registers a session_start handler");
+	assert.equal(virtual.provider, "dynamic");
+	assert.equal(virtual.id, "auto");
 	await handler({ reason: "startup" }, ctx);
 	assert.deepEqual(setCalls, ["unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M"], "27B beats the 9B on the other server");
 	assert.ok(registered.has("unsloth"), "a model outside the static catalog gets registered");
@@ -190,8 +194,96 @@ try {
 	ctx.model = registryModels.find((m) => m.id === setCalls[0]);
 	await handler({ reason: "startup" }, ctx);
 	assert.equal(setCalls.length, 1, "already on the best model: no switch");
+
+	ctx.model = { provider: "dynamic", id: "auto", api: "pi-virtual" };
+	await handler({ reason: "startup" }, ctx);
+	assert.equal(setCalls.length, 1, "a selected virtual model is never overridden at startup");
 } finally {
 	globalThis.fetch = originalFetch;
 	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
 	delete process.env.TEST_TOKEN;
+}
+
+const cand = (id, provider) => ({ model: { provider, id }, discovered: { id }, source: { provider }, base: "http://x", order: 0 });
+assert.equal(mod.keepCachedModel("user", { provider: "lmstudio", id: "qwen3.8-9b" }, [cand("qwen3.8-9b", "lmstudio")]), true);
+assert.equal(mod.keepCachedModel("user", { provider: "lmstudio", id: "qwen3.8-9b" }, [cand("unsloth/27b", "unsloth")]), false);
+assert.equal(mod.keepCachedModel("continuation", { provider: "x", id: "y" }, []), true);
+assert.equal(mod.keepCachedModel("retry", { provider: "x", id: "y" }, []), true);
+assert.equal(mod.keepCachedModel("user", undefined, []), false);
+assert.equal(mod.isVirtual({ api: "pi-virtual" }), true);
+assert.equal(mod.isVirtual({ provider: "dynamic", id: "auto" }), true);
+assert.equal(mod.isVirtual({ provider: "unsloth", id: "x" }), false);
+
+process.env.DYNAMIC_MODEL_PICKER_CONFIG = integrationConfig;
+const routerFetch = stubFetch();
+routerFetch.routes.set("http://un:8888/api/inference/loaded-models", () =>
+	routerFetch.ok({ data: [{ id: "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", loaded: true, context_length: 32768 }] }),
+);
+routerFetch.routes.set("http://ls:1234/api/v1/models", () =>
+	routerFetch.ok({ models: [{ type: "llm", key: "qwen3.8-9b", loaded_instances: [{ config: { context_length: 32768 } }] }] }),
+);
+const routerRegistry = [
+	{ provider: "unsloth", id: "unsloth/GLM-5.3-Flash-GGUF", name: "GLM", input: ["text"], cost: {}, contextWindow: 128000, maxTokens: 32000 },
+	{ provider: "lmstudio", id: "qwen3.8-9b", name: "Qwen 9B", input: ["text"], cost: {}, contextWindow: 32768, maxTokens: 32000 },
+];
+const routerPi = {
+	registerProvider: (name, config) => {
+		for (const model of config.models) {
+			if (!routerRegistry.some((m) => m.provider === name && m.id === model.id)) routerRegistry.push({ ...model, provider: name });
+		}
+	},
+};
+const routerCtx = {
+	model: { provider: "dynamic", id: "auto", api: "pi-virtual" },
+	modelRegistry: {
+		find: (provider, id) => routerRegistry.find((m) => m.provider === provider && m.id === id),
+		getAll: () => routerRegistry,
+	},
+};
+const nineB = routerCtx.modelRegistry.find("lmstudio", "qwen3.8-9b");
+const fourteenB = { provider: "lmstudio", id: "gone-14b" };
+const request = (reason, previous, failed) => ({
+	model: routerCtx.model,
+	thinkingLevel: "off",
+	reason,
+	...(previous ? { previous: { model: previous, thinkingLevel: "medium" } } : {}),
+	...(failed ? { failed: { model: failed, thinkingLevel: "medium", message: {} } } : {}),
+	messages: [],
+});
+const router = mod.virtualModelDefinition(routerPi, routerFetch.fetchImpl, 0);
+try {
+	const first = await router.route(request("user"), routerCtx);
+	assert.equal(first.model.id, "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", "a fresh user turn picks the biggest loaded model");
+	const cached = await router.route(request("user", nineB), routerCtx);
+	assert.equal(cached.model, nineB, "a loaded previous model wins to keep its cache");
+	assert.equal(cached.thinkingLevel, "medium", "the previous thinking level survives the route");
+	const continued = await router.route(request("continuation", fourteenB), routerCtx);
+	assert.equal(continued.model, fourteenB, "tool follow-ups stay on the model that handled the turn");
+	const retried = await router.route(request("retry", nineB, fourteenB), routerCtx);
+	assert.equal(retried.model, fourteenB, "retries stay on the failed model");
+	const direct = await router.route(request("direct", nineB), routerCtx);
+	assert.equal(direct.model, nineB, "direct requests keep a loaded previous model too");
+
+	routerFetch.routes.clear();
+	const fallback = await router.route(request("user"), routerCtx);
+	assert.equal(fallback.model.id, "unsloth/GLM-5.3-Flash-GGUF", "no servers: fall back to a physical catalog model");
+} finally {
+	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
+}
+
+const counted = stubFetch();
+counted.routes.set("http://ls:1234/api/v1/models", () =>
+	counted.ok({ models: [{ type: "llm", key: "qwen3.8-9b", loaded_instances: [{ config: {} }] }] }),
+);
+process.env.DYNAMIC_MODEL_PICKER_CONFIG = path.join(home, "lm-only.json");
+fs.writeFileSync(process.env.DYNAMIC_MODEL_PICKER_CONFIG, JSON.stringify({ sources: [
+	{ type: "lmstudio", provider: "lmstudio", url: "http://ls:1234" },
+] }));
+try {
+	const cachedRouter = mod.virtualModelDefinition({ registerProvider: () => {} }, counted.fetchImpl, 60_000);
+	await cachedRouter.route(request("user"), routerCtx);
+	await cachedRouter.route(request("user"), routerCtx);
+	assert.equal(counted.calls.length, 1, "discovery is cached across requests within the TTL");
+} finally {
+	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
 }

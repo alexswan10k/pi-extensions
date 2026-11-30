@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ModelRouteRequest,
+	ProviderModelConfig,
+} from "@earendil-works/pi-coding-agent";
 
 export type SourceType = "lmstudio" | "unsloth" | "openai";
 
@@ -37,6 +42,10 @@ type FetchLike = (url: string, init?: any) => Promise<any>;
 const DEFAULT_LM_STUDIO_URL = "http://127.0.0.1:1234";
 const DEFAULT_UNSLOTH_URL = "http://127.0.0.1:8888/v1";
 const FETCH_TIMEOUT_MS = 2500;
+const DISCOVERY_CACHE_MS = 5000;
+const VIRTUAL_PROVIDER = "dynamic";
+const VIRTUAL_ID = "auto";
+const VIRTUAL_API = "pi-virtual";
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const SOURCE_TYPES: SourceType[] = ["lmstudio", "unsloth", "openai"];
 
@@ -182,14 +191,14 @@ export function parseModels(source: Source, data: any): DiscoveredModel[] {
 export async function discover(
 	source: Source,
 	fetchImpl: FetchLike = fetch,
+	signal?: AbortSignal,
 ): Promise<{ models: DiscoveredModel[]; base?: string }> {
+	const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+	const abort = signal ? AbortSignal.any([timeout, signal]) : timeout;
 	for (const endpoint of endpointsFor(source)) {
 		try {
 			const headers: Record<string, string> = source.token ? { Authorization: `Bearer ${source.token}` } : {};
-			const response = await fetchImpl(endpoint.url, {
-				headers,
-				signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-			});
+			const response = await fetchImpl(endpoint.url, { headers, signal: abort });
 			if (!response.ok) continue;
 			const data = await response.json();
 			const models = parseModels(source, data);
@@ -211,6 +220,20 @@ export function pickBest(candidates: Candidate[]): Candidate | undefined {
 	return [...candidates].sort(
 		(a, b) => paramScore(b.discovered.id) - paramScore(a.discovered.id) || a.order - b.order,
 	)[0];
+}
+
+export function keepCachedModel(
+	reason: string,
+	previous: { provider: string; id: string } | undefined,
+	candidates: Candidate[],
+): boolean {
+	if (!previous) return false;
+	if (reason === "continuation" || reason === "retry") return true;
+	return candidates.some((candidate) => candidate.model.provider === previous.provider && candidate.model.id === previous.id);
+}
+
+export function isVirtual(model: any): boolean {
+	return Boolean(model && (model.api === VIRTUAL_API || (model.provider === VIRTUAL_PROVIDER && model.id === VIRTUAL_ID)));
 }
 
 export function shouldSwitch(reason: string | undefined, argv: string[] = process.argv): boolean {
@@ -271,20 +294,94 @@ function ensureRegistered(pi: any, ctx: any, source: Source, base: string, model
 	});
 }
 
+export async function collectCandidates(
+	pi: any,
+	ctx: any,
+	sources: Source[],
+	fetchImpl: FetchLike = fetch,
+	signal?: AbortSignal,
+): Promise<Candidate[]> {
+	const candidates: Candidate[] = [];
+	let order = 0;
+	for (const source of sources) {
+		const { models, base } = await discover(source, fetchImpl, signal);
+		if (!base) continue;
+		ensureRegistered(pi, ctx, source, base, models);
+		for (const discovered of models) {
+			const model = ctx?.modelRegistry?.find?.(source.provider, discovered.id);
+			if (model) candidates.push({ model, source, discovered, base, order: order++ });
+		}
+	}
+	return candidates;
+}
+
+export function virtualModelDefinition(
+	pi: any,
+	fetchImpl: FetchLike = fetch,
+	cacheMs = DISCOVERY_CACHE_MS,
+): {
+	provider: string;
+	id: string;
+	name: string;
+	thinkingLevels: any;
+	input: ("text" | "image")[];
+	contextWindow: number;
+	maxTokens: number;
+	route(request: ModelRouteRequest<any>, ctx: ExtensionContext): Promise<any>;
+} {
+	let cachedAt = 0;
+	let cached: Candidate[] = [];
+
+	async function candidatesFor(ctx: ExtensionContext, signal?: AbortSignal): Promise<Candidate[]> {
+		if (cached.length && Date.now() - cachedAt < cacheMs) return cached;
+		try {
+			cached = await collectCandidates(pi, ctx, resolveSources(), fetchImpl, signal);
+			cachedAt = Date.now();
+		} catch {
+			cached = [];
+		}
+		return cached;
+	}
+
+	function physicalFallback(ctx: ExtensionContext): any {
+		return (ctx?.modelRegistry?.getAll?.() || []).find((model: any) => !isVirtual(model) && model.api !== VIRTUAL_API);
+	}
+
+	return {
+		provider: VIRTUAL_PROVIDER,
+		id: VIRTUAL_ID,
+		name: "Dynamic (auto)",
+		thinkingLevels: ["off"],
+		input: ["text"],
+		contextWindow: 128_000,
+		maxTokens: 32_000,
+		async route(request, ctx) {
+			const level = request.failed?.thinkingLevel ?? request.previous?.thinkingLevel ?? request.thinkingLevel ?? "off";
+			const previous = request.previous?.model;
+			if (request.reason === "retry" && request.failed?.model) {
+				return { model: request.failed.model, thinkingLevel: level };
+			}
+			if (request.reason === "continuation" && previous) {
+				return { model: previous, thinkingLevel: level };
+			}
+			const candidates = await candidatesFor(ctx, request.signal);
+			if (keepCachedModel(request.reason, previous, candidates)) {
+				return { model: previous!, thinkingLevel: level };
+			}
+			const best = pickBest(candidates);
+			const model = best?.model || previous || physicalFallback(ctx);
+			if (!model) throw new Error("dynamic-model-picker: no physical model available");
+			return { model, thinkingLevel: level };
+		},
+	};
+}
+
 export default function (pi: ExtensionAPI) {
+	pi.registerVirtualModel(virtualModelDefinition(pi));
 	pi.on("session_start", async (event: any, ctx: any) => {
 		if (!shouldSwitch(event?.reason)) return;
-		const candidates: Candidate[] = [];
-		let order = 0;
-		for (const source of resolveSources()) {
-			const { models, base } = await discover(source);
-			if (!base) continue;
-			ensureRegistered(pi, ctx, source, base, models);
-			for (const discovered of models) {
-				const model = ctx?.modelRegistry?.find?.(source.provider, discovered.id);
-				if (model) candidates.push({ model, source, discovered, base, order: order++ });
-			}
-		}
+		if (isVirtual(ctx?.model)) return;
+		const candidates = await collectCandidates(pi, ctx, resolveSources());
 		const best = pickBest(candidates);
 		if (!best) return;
 		const current = ctx?.model;
