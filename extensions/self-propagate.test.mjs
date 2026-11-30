@@ -18,7 +18,7 @@ const BRANCH = [
 	{ id: "e3", type: "message", message: { role: "user", content: "also add a watchdog" } },
 ];
 
-function boot(sessionId, { tokens = 1000, branch = BRANCH, model } = {}) {
+function boot(sessionId, { tokens = 1000, branch = BRANCH, model, window } = {}) {
 	const tools = {};
 	const commands = {};
 	const events = {};
@@ -45,7 +45,7 @@ function boot(sessionId, { tokens = 1000, branch = BRANCH, model } = {}) {
 			getSessionFile: () => path.join(dir, `${sessionId}.jsonl`),
 			getBranch: () => branch,
 		},
-		getContextUsage: () => ({ contextWindow: 100000, tokens }),
+		getContextUsage: () => ({ contextWindow: window ?? model?.contextWindow ?? 100000, tokens }),
 		ui: {
 			notify: (m) => notifyLog.push(String(m)),
 			setStatus: () => {},
@@ -79,6 +79,8 @@ assert.equal(s1.readMemory().idleCompactMinutes, 45, "one idle self-compact nudg
 assert.equal(s1.readMemory().goalSeedRequested, false, "no goal by default");
 assert.ok(globalThis.__pi_self_propagate_timer_v1__, "idle-nudge watchdog installed by default");
 
+// The original flow applies checkpoints at turn end. That is now an explicit policy, so phase 1 sets it.
+await s1.commands["self-propagate"].handler("policy always", s1.ctx);
 await s1.commands["self-propagate"].handler("on here", s1.ctx);
 await s1.commands["self-propagate"].handler("budget 0.7", s1.ctx);
 await s1.commands["self-propagate"].handler("wake once 10", s1.ctx);
@@ -106,8 +108,9 @@ assert.equal(mem.keepAwakeMinutes, 5, "keep-awake persisted");
 assert.equal(mem.anchorEntryId, "e3", "anchor persisted");
 assert.equal(mem.minPinnedTurns, 1, "floor persisted");
 assert.equal(Object.keys(mem.kv).length, 2, "kv persisted");
-assert.equal(mem.pendingCompaction?.summary, "daemon scaffold done; watchdog next", "queued checkpoint persisted");
-assert.equal(mem.pendingCompaction?.keepFirstTurns, 0, "raw keepFirstTurns stored; floor applies at extraction");
+assert.equal(mem.proposal?.summary, "daemon scaffold done; watchdog next", "proposed checkpoint persisted");
+assert.equal(mem.pendingCompaction, null, "a proposal is not queued until it is applied");
+assert.equal(mem.proposal?.keepFirstTurns, 0, "raw keepFirstTurns stored; floor applies at extraction");
 
 // ---- Phase 2: fresh process resumes the same session --------------------------
 const s2 = boot("sess-a", { tokens: 95000 }); // 95000/70000 = 136% of ceiling
@@ -140,15 +143,13 @@ assert.match(statusOut, /wake once 10m/, "wake-once restored");
 assert.match(statusOut, /seeded/, "goal restored");
 assert.match(statusOut, /anchor: e3/, "anchor restored");
 
-// The restored checkpoint blocks tool calls again
-const blocked = await toolCall(s2, "bash");
-assert.equal(blocked?.block, true, "restored pendingCompaction blocks tools after restart");
-assert.match(blocked.reason, /self_compact has already been scheduled/);
-assert.equal((await toolCall(s2, "goal_set"))?.block, true, "goal_set also blocked while compaction is queued");
+// A restored proposal is inert: nothing is queued, so tools are not blocked
+const proposalTool = await toolCall(s2, "bash");
+assert.notEqual(proposalTool?.block, true, "a restored proposal does not block tools");
 
-// `compact` no-ops while a compaction is pending (its force path is asserted after agent_end)
+// `compact` no-ops while a checkpoint is pending (its force path is asserted after agent_end)
 await s2.commands["self-propagate"].handler("compact", s2.ctx);
-assert.match(notified(s2), /already queued/i, "compact reports the queued checkpoint instead of steering");
+assert.match(notified(s2), /already queued/i, "compact reports the pending checkpoint instead of steering");
 
 // Checkpoint composition is verified through the elision itself: agent_end
 // applies the queued checkpoint as a cut, persisted in memory state, exactly
@@ -327,9 +328,10 @@ assert.doesNotMatch(skipOut.systemPrompt, /No session goal set/, "skip disables 
 fs.writeFileSync(path.join(dir, ".pi", "memory", "sess-fail.json"), JSON.stringify({ enabled: true }));
 const s10 = boot("sess-fail");
 await s10.events.session_start({}, s10.ctx);
+await s10.commands["self-propagate"].handler("policy always", s10.ctx);
 assert.equal(s10.activeTools.includes("wake_defer"), true, "wake_defer declared with the default 45m idle nudge");
 await s10.tools.self_compact.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false }, undefined, undefined, s10.ctx);
-assert.equal(s10.readMemory().pendingCompaction?.summary, "mid-flight checkpoint", "checkpoint queued at tool time");
+assert.equal(s10.readMemory().proposal?.summary, "mid-flight checkpoint", "checkpoint proposed at tool time");
 await s10.events.agent_end({}, s10.ctx);
 assert.equal(s10.readMemory().pendingCompaction, null, "checkpoint applied at turn end");
 assert.ok(s10.readMemory().cut, "cut boundary persisted — no pi compaction involved");
@@ -381,16 +383,16 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
   await s13.tools.wake_defer.execute("g1", { minutes: 300, summary: "waiting for the CI run to finish" }, undefined, undefined, s13.ctx);
   const m13 = s13.readMemory();
   assert.ok(m13.wakeDeferredUntil > Date.now() + 290 * 60_000, "the 300m deferral the model asked for is honored in full");
-  assert.ok(m13.pendingCompaction, "over the gate => a shrink compaction is auto-queued");
-  assert.equal(m13.pendingCompaction.continueAfter, false, "auto-queue sleeps after shrinking, does not resume");
-  assert.match(m13.pendingCompaction.summary, /waiting for the CI run/, "the agent's own summary is used for the checkpoint");
+  assert.ok(m13.proposal?.applyOnProposal, "over the gate => a shrink checkpoint is proposed and marked to apply");
+  assert.equal(m13.proposal.continueAfter, false, "auto-queue sleeps after shrinking, does not resume");
+  assert.match(m13.proposal.summary, /waiting for the CI run/, "the agent's own summary is used for the checkpoint");
 
   // The agent that compacted FIRST (continueAfter: true) defers as-is: its summary wins.
   await s13.tools.self_compact.execute("g2", { summary: "deliberate checkpoint: step 2 done", continueAfter: true }, undefined, undefined, s13.ctx);
   const d = await s13.tools.wake_defer.execute("g3", { minutes: 120 }, undefined, undefined, s13.ctx);
   const m13b = s13.readMemory();
-  assert.match(m13b.pendingCompaction.summary, /deliberate checkpoint/, "the agent's own self_compact summary is preserved");
-  assert.equal(m13b.pendingCompaction.continueAfter, true, "the agent chose to continue after its shrink");
+  assert.match(m13b.proposal.summary, /deliberate checkpoint/, "the agent's own self_compact summary is preserved");
+  assert.equal(m13b.proposal.continueAfter, true, "the agent chose to continue after its shrink");
   assert.ok(m13b.wakeDeferredUntil > Date.now() + 110 * 60_000, "and the deferral still holds for the full request");
   assert.equal(d.details.autoCompaction, undefined, "no second compaction overwrites the first");
 }
@@ -425,6 +427,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 {
   const s = boot("sess-off");
   await s.events.session_start({}, s.ctx);
+  await s.commands["self-propagate"].handler("policy always", s.ctx);
   await s.tools.self_compact.execute("o1", { summary: "off/on elision", continueAfter: false }, undefined, undefined, s.ctx);
   await s.events.agent_end({}, s.ctx);
   const msgs = BRANCH.map((e) => e.message);
@@ -500,10 +503,13 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   const s = boot("sess-settle");
   await s.events.session_start({}, s.ctx);
   await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-  assert.equal(s.readMemory().settleCompact, true, "settle poke on by default");
+  assert.equal(s.readMemory().settleCompact, false, "settle poke off by default");
   assert.equal(s.readMemory().settleNudgePending, false, "no poke pending at boot");
   assert.equal(s.readMemory().settleCompacted, false, "no compaction recorded at boot");
 
+  // One-liner to turn it on for this session
+  await s.commands["self-propagate"].handler("settle on", s.ctx);
+  assert.equal(s.readMemory().settleCompact, true, "settle on persists");
   await s.events.agent_settled({ aborted: false }, s.ctx);
   assert.equal(s.sent.length, 1, "one poke at settle");
   assert.match(s.sent[0].msg, /settle_compact_poke/, "poke carries the marker tag");
@@ -558,6 +564,8 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   try {
     const compacted = boot("sess-settle-compacted", { tokens: 30000 });
     await compacted.events.session_start({}, compacted.ctx);
+    await compacted.commands["self-propagate"].handler("settle on", compacted.ctx);
+    await compacted.commands["self-propagate"].handler("policy always", compacted.ctx);
     await compacted.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "work" }, compacted.ctx);
     await compacted.events.agent_settled({ aborted: false }, compacted.ctx);
     assert.equal(compacted.sent.length, 1, "settle pokes");
@@ -572,6 +580,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 
     const declined = boot("sess-settle-declined", { tokens: 30000 });
     await declined.events.session_start({}, declined.ctx);
+    await declined.commands["self-propagate"].handler("settle on", declined.ctx);
     await declined.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "work" }, declined.ctx);
     await declined.events.agent_end({}, declined.ctx);
     await declined.events.agent_settled({ aborted: false }, declined.ctx);
@@ -599,5 +608,90 @@ const leftovers = fs.readdirSync(path.join(dir, ".pi", "memory")).filter((f) => 
 assert.deepEqual(leftovers, [], "no .tmp files left behind");
 
 clearInterval(globalThis.__pi_self_propagate_timer_v1__);
+// ---- Phase 18: proposals — the user decides when a checkpoint applies ------------
+{
+  const branch = BRANCH.map((e) => ({ ...e, message: { ...e.message } }));
+  const pr = boot("sess-proposal", { branch, tokens: 40000 });
+  await pr.events.session_start({}, pr.ctx);
+  await pr.events.before_agent_start({ systemPrompt: "base" }, pr.ctx);
+
+  // default policy is ask: a proposal is recorded and nothing is cut at turn end
+  assert.equal(pr.readMemory().policy, "ask", "policy defaults to ask");
+  await pr.tools.self_compact.execute("p1", { summary: "proposal summary", continueAfter: false }, undefined, undefined, pr.ctx);
+  await pr.events.agent_end({}, pr.ctx);
+  assert.equal(pr.readMemory().cut, null, "ask: no cut is applied at turn end");
+  assert.equal(pr.readMemory().proposal?.summary, "proposal summary", "the proposal waits");
+  assert.equal(await pr.events.context({ messages: BRANCH.map((e) => e.message) }, pr.ctx), undefined, "ask: the window is unchanged");
+  assert.match(notified(pr), /Checkpoint proposed/, "the user is told a checkpoint is waiting");
+  assert.match(notified(pr), /Prefix 40k/, "the decision shows the prefix size");
+
+  // the conversation keeps going; the proposal still cuts at the point it was made
+  branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "more work after the proposal" } });
+  branch.push({ id: "e5", type: "message", message: { role: "user", content: "and one more question" } });
+  await pr.commands["self-propagate"].handler("apply", pr.ctx);
+  const applied = pr.readMemory().cut;
+  assert.ok(applied, "apply cuts the checkpoint");
+  assert.equal(applied.prefixCount, 3, "cut stays at the proposal point, not the live end");
+  assert.equal(pr.readMemory().proposal, null, "applied proposal is cleared");
+  const after = await pr.events.context({ messages: branch.map((e) => e.message) }, pr.ctx);
+  assert.equal(after.messages.length, 1 + 2, "checkpoint then the two turns that came after the proposal");
+
+  // dismiss drops a proposal without applying it
+  const dm = boot("sess-dismiss", { tokens: 40000 });
+  await dm.events.session_start({}, dm.ctx);
+  await dm.tools.self_compact.execute("d1", { summary: "dropped", continueAfter: false }, undefined, undefined, dm.ctx);
+  await dm.commands["self-propagate"].handler("dismiss", dm.ctx);
+  assert.equal(dm.readMemory().proposal, null, "dismiss clears the proposal");
+  await dm.events.agent_end({}, dm.ctx);
+  assert.equal(dm.readMemory().cut, null, "dismissed proposal never applies");
+  assert.match(notified(dm), /dropped/, "dismiss confirms");
+}
+
+// ---- Phase 19: cache-aware policy, and the manual compact applies at once -------
+{
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    const warm = boot("sess-cold-warm", { tokens: 40000 });
+    await warm.events.session_start({}, warm.ctx);
+    await warm.commands["self-propagate"].handler("policy cold", warm.ctx);
+    await warm.events.before_agent_start({ systemPrompt: "base" }, warm.ctx);
+    await warm.tools.self_compact.execute("w1", { summary: "warm one", continueAfter: false }, undefined, undefined, warm.ctx);
+    await warm.events.agent_end({}, warm.ctx);
+    assert.equal(warm.readMemory().cut, null, "cold policy keeps a proposal while the cache is warm");
+    assert.match(notified(warm), /WARM/, "decision says the cache is warm");
+
+    now += 15 * 60_000; // the KV cache is now cold; the next request is the decision point
+    await warm.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "back again" }, warm.ctx);
+    assert.ok(warm.readMemory().cut, "cold policy applies the proposal before the first request after the cache went cold");
+
+    const forced = boot("sess-manual", { tokens: 40000 });
+    await forced.events.session_start({}, forced.ctx);
+    await forced.commands["self-propagate"].handler("compact", forced.ctx);
+    await forced.tools.self_compact.execute("m1", { summary: "manual compact", continueAfter: false }, undefined, undefined, forced.ctx);
+    await forced.events.agent_end({}, forced.ctx);
+    assert.ok(forced.readMemory().cut, "/self-propagate compact applies at turn end, regardless of policy");
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+// ---- Phase 20: the window follows the live model; a null usage reads as the floor --
+{
+  // auto router: the selected model is a 16k placeholder; pi's usage window is the routed model's
+  const auto = boot("sess-auto", { model: { contextWindow: 16000, api: "pi-virtual" }, window: 100000, tokens: 5000 });
+  await auto.events.session_start({}, auto.ctx);
+  await auto.commands["self-propagate"].handler("on", auto.ctx);
+  const head = await auto.events.before_agent_start({ systemPrompt: "base" }, auto.ctx);
+  assert.match(head.systemPrompt, /budget: 65k tokens \(65% of the 100k-token/, "ceiling uses the routed window, not the 16k virtual placeholder");
+
+  // after a compaction pi reports tokens: null; the budget reads the floor, not zero
+  const nul = boot("sess-null-usage", { tokens: null });
+  await nul.events.session_start({}, nul.ctx);
+  await nul.commands["self-propagate"].handler("status", nul.ctx);
+  assert.match(notified(nul), /\(20000\/65000 tokens/, "null usage counts as the post-compact floor (bootstrap 20k), not 0");
+}
+
 console.log("self-propagate: all durability asserts pass");
 process.exit(0);

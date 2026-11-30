@@ -20,6 +20,8 @@ const LEGACY_GRACE_TURNS = 5; // sessions that opted in under the old default ke
 // after 45m, never the repeating keep-awake cron.
 const DEFAULT_BUDGET_RATIO = 0.65;
 const DEFAULT_IDLE_COMPACT_MINUTES = 45;
+// The local KV cache survives roughly 10-15m of silence. Under 10m we call it warm.
+const CACHE_WARM_MS = 10 * 60_000;
 const LEGACY_IDLE_COMPACT_MINUTES = 15;
 // Local-model cache reality: there is NO TTL — other local sessions evict this
 // session's KV cache via memory pressure, typically within 10-15m of silence, and
@@ -52,18 +54,26 @@ const PRESSURE_ABS_TOKENS = 25_000;
 // model-dependent byte is the numeric ceiling line, which changes solely on a
 // model switch or `/self-propagate budget` — both already cost a full prompt
 // rebuild, so the head stays cache-stable.
+// The window the session is running on now. Pi's usage window follows the model that
+// actually answers (under the auto router, the routed physical model). The selected model
+// can be the virtual router, whose 16k is a placeholder, so it is only a last resort.
+function windowOf(ctx: ExtensionContext): number {
+  const fromUsage = ctx.getContextUsage?.()?.contextWindow;
+  if (fromUsage) return fromUsage;
+  const m: any = (ctx as any).model;
+  if (m?.contextWindow && m.api !== "pi-virtual") return m.contextWindow;
+  return 128000;
+}
+
 function renderProtocolBlock(ctx: ExtensionContext, persisted: PersistedSessionState): string {
-  const window =
-    (ctx as any).model?.contextWindow ||
-    ctx.getContextUsage?.()?.contextWindow ||
-    128000;
+  const window = windowOf(ctx);
   const ceiling = Math.floor(window * persisted.budgetRatio);
   return (
     `\n\n## Self-Propagation & Context Protocol\n` +
     `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (${Math.round(persisted.budgetRatio * 100)}% of the ${Math.round(window / 1000)}k-token model window). [Context: ...] tool tags, the footer and <self_propagate_budget> alerts are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
     `- Persistent Working Memory: use \`memory_store\` or \`self_compact.memoryUpserts\` for durable facts that survive compaction (current count: see /self-propagate status).\n` +
     `- Session goal: if one is set, it is re-baked into every self-propagate checkpoint. Manage it with \`/self-propagate goal\` (opt-in; off by default).\n` +
-    `- When calling \`self_compact\`, your window is cut down to your checkpoint: your \`summary\` plus, if set, the session goal and working memory ride the head of every future request. Your \`summary\` must contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
+    `- When calling \`self_compact\`, the user decides when your checkpoint applies, and until then your full window stays. Once applied, your \`summary\` plus the session goal and working memory ride the head of future requests. Your \`summary\` must contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
     (persisted.keepAwakeMinutes > 0 || persisted.idleCompactMinutes > 0
       ? `- Local cache has no TTL — other local sessions evict it within ~10-15m of silence and a bust re-reads the whole prefix. So never sleep on a fat prefix: \`wake_defer\` auto-compacts first when the prefix is 25k+ (or 5k+ above the post-compact floor, if larger) — one planned bust, then it holds the full deferral (any duration; 0 clears); below that, deferral is cheap. If you want to CONTINUE after shrinking, call \`self_compact\` (continueAfter: true) before \`wake_defer\`.\n`
       : "")
@@ -99,6 +109,8 @@ interface PersistedSessionState {
   // Durable across restarts so a restart cannot escape the grace lock or lose a
   // queued checkpoint. Ephemeral execution flags (isBusy/isCompacting) are NOT here.
   pendingCompaction: PendingCompaction | null;
+  proposal: Proposal | null; // a checkpoint the model proposed; applies only when the user (or policy) says so
+  policy: "ask" | "cold" | "always"; // ask: user decides; cold: apply only when the cache is cold; always: apply at turn end
   cut: CutCheckpoint | null;
   overBudgetTurns: number;
   idleCompactWarned: boolean;
@@ -107,11 +119,26 @@ interface PersistedSessionState {
   graceTurns: number; // 2 by default; 5 for legacy files that explicitly opted in
 }
 
+interface CutSnapshot {
+  prefixCount: number;
+  anchorRole: string;
+  anchorSample: string;
+}
+
 interface PendingCompaction {
   summary: string;
   keepFirstTurns: number;
   continueAfter: boolean;
   nextObjective?: string;
+  snapshot?: CutSnapshot; // where the summary was true; set when proposed, else the live end of the transcript
+}
+
+interface Proposal extends PendingCompaction {
+  proposedAt: string;
+  tokensAtProposal: number;
+  floorAtProposal: number;
+  applyOnProposal: boolean;
+  announced: boolean;
 }
 
 // An applied self-propagate checkpoint. The elision runs in the `context`
@@ -131,6 +158,7 @@ interface RuntimeState {
   persisted: PersistedSessionState;
   isBusy: boolean;
   isCompacting: boolean;
+  forceApplyNext: boolean; // set by /self-propagate compact: the next proposal applies at turn end
   awaitingFloorMeasurement: boolean; // measure the floor on the next request after a compaction
   lastActiveAt: number; // idle clock: reset at every session start, never persisted
   latestCtx: ExtensionContext | null;
@@ -148,7 +176,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       budgetRatio: DEFAULT_BUDGET_RATIO,
       keepAwakeMinutes: 0,
       idleCompactMinutes: DEFAULT_IDLE_COMPACT_MINUTES,
-      settleCompact: true,
+      settleCompact: false,
       settleNudgePending: false,
       settleCompacted: false,
       minPinnedTurns: 1,
@@ -157,6 +185,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       pinnedContext: null,
       kv: {},
       pendingCompaction: null,
+      proposal: null,
+      policy: "ask",
       cut: null,
       overBudgetTurns: 0,
       idleCompactWarned: false,
@@ -166,6 +196,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     },
     isBusy: false,
     isCompacting: false,
+    forceApplyNext: false,
     awaitingFloorMeasurement: false,
     lastActiveAt: Date.now(),
     latestCtx: null,
@@ -211,6 +242,23 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                   typeof rawPc.nextObjective === "string" ? rawPc.nextObjective : undefined,
               }
             : null;
+        const rawProp = raw.proposal;
+        const proposal: Proposal | null =
+          rawProp && typeof rawProp.summary === "string" && rawProp.summary.trim()
+            ? {
+                summary: rawProp.summary,
+                keepFirstTurns: Number(rawProp.keepFirstTurns ?? 1) || 1,
+                continueAfter: Boolean(rawProp.continueAfter),
+                nextObjective: typeof rawProp.nextObjective === "string" ? rawProp.nextObjective : undefined,
+                snapshot: rawProp.snapshot ?? undefined,
+                proposedAt: String(rawProp.proposedAt || ""),
+                tokensAtProposal: Number(rawProp.tokensAtProposal) || 0,
+                floorAtProposal: Number(rawProp.floorAtProposal) || 0,
+                applyOnProposal: Boolean(rawProp.applyOnProposal),
+                announced: Boolean(rawProp.announced),
+              }
+            : null;
+        const policy = ["ask", "cold", "always"].includes(raw.policy) ? raw.policy : "ask";
         const rawCut = raw.cut;
         const cut: CutCheckpoint | null =
           rawCut &&
@@ -252,7 +300,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             0,
             1440
           ),
-          settleCompact: raw.settleCompact !== false,
+          settleCompact: raw.settleCompact === true,
           settleNudgePending: Boolean(raw.settleNudgePending ?? false),
           settleCompacted: Boolean(raw.settleCompacted ?? false),
           minPinnedTurns: Math.max(1, Number(raw.minPinnedTurns ?? 1) || 1),
@@ -262,6 +310,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           pinnedContext,
           kv: raw.kv && typeof raw.kv === "object" ? raw.kv : {},
           pendingCompaction,
+          proposal,
+          policy,
           cut,
           overBudgetTurns: Math.max(0, Math.floor(Number(raw.overBudgetTurns) || 0)),
           idleCompactWarned: Boolean(raw.idleCompactWarned ?? false),
@@ -281,7 +331,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       budgetRatio: DEFAULT_BUDGET_RATIO,
       keepAwakeMinutes: 0,
       idleCompactMinutes: DEFAULT_IDLE_COMPACT_MINUTES,
-      settleCompact: true,
+      settleCompact: false,
       settleNudgePending: false,
       settleCompacted: false,
       minPinnedTurns: 1,
@@ -290,6 +340,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       pinnedContext: null,
       kv: {},
       pendingCompaction: null,
+      proposal: null,
+      policy: "ask",
       cut: null,
       overBudgetTurns: 0,
       idleCompactWarned: false,
@@ -465,16 +517,17 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // --- Context Budget Accounting ---
   function getBudgetMetrics(ctx: ExtensionContext) {
     const usage = ctx.getContextUsage?.();
-    const physicalWindow =
-      usage?.contextWindow || (ctx as any).model?.contextWindow || 128000;
+    const physicalWindow = windowOf(ctx);
     const budgetCeiling = Math.floor(
       physicalWindow * state.persisted.budgetRatio
     );
-    const tokens = usage?.tokens ?? 0;
+    const floor = state.persisted.cacheFloorTokens;
+    // After a compaction pi reports tokens: null until the next response. Zero would hide
+    // the prefix, so the post-compact floor (system + tools + checkpoint) stands in for it.
+    const tokens = usage?.tokens ?? floor;
     const budgetPercent =
       budgetCeiling > 0 ? Math.round((tokens / budgetCeiling) * 100) : 0;
 
-    const floor = state.persisted.cacheFloorTokens;
     const history = Math.max(0, tokens - floor);
     return {
       tokens,
@@ -784,6 +837,64 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return { checkpoint, kvKeys, degraded: problems.length > 0 };
   }
 
+  // --- Proposals: the model proposes a checkpoint, the user decides when it applies ---
+  function branchSnapshot(ctx: ExtensionContext): CutSnapshot | null {
+    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
+    const prefixCount = visibleMessageCount(branch);
+    const anchor = anchorOfBranch(branch);
+    return prefixCount > 0 && anchor ? { prefixCount, anchorRole: anchor.role, anchorSample: anchor.sample } : null;
+  }
+
+  function cacheWarm(): { warm: boolean; idleMin: number } {
+    const idleMs = Date.now() - state.lastActiveAt;
+    return { warm: idleMs < CACHE_WARM_MS, idleMin: Math.round(idleMs / 60_000) };
+  }
+
+  function decisionText(ctx: ExtensionContext, p: Proposal): string {
+    const { tokens, floorTokens } = getBudgetMetrics(ctx);
+    const k = (n: number) => `${Math.round(n / 1000)}k`;
+    const { warm, idleMin } = cacheWarm();
+    const cache = warm
+      ? `Cache is WARM (last active ${idleMin}m ago): keeping costs nothing now; applying re-reads ~${k(floorTokens)} on the next request instead of hitting cache.`
+      : `Cache is COLD (idle ${idleMin}m): the next request re-reads ~${k(tokens)} either way; applying cuts that to ~${k(floorTokens)}, so applying is the cheap choice.`;
+    return `Checkpoint proposed (${p.proposedAt}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${cache} /self-propagate apply to compact now, /self-propagate dismiss to drop it, or keep working uncompacted.`;
+  }
+
+  function propose(ctx: ExtensionContext, job: PendingCompaction, applyOnProposal: boolean): void {
+    const { tokens, floorTokens } = getBudgetMetrics(ctx);
+    state.persisted.proposal = {
+      ...job,
+      snapshot: branchSnapshot(ctx) ?? undefined,
+      proposedAt: new Date().toISOString(),
+      tokensAtProposal: tokens,
+      floorAtProposal: floorTokens,
+      applyOnProposal,
+      announced: false,
+    };
+    state.persisted.pendingCompaction = null;
+    saveState(ctx);
+    updateFooterStatus(ctx);
+  }
+
+  /** Move the proposal into the queue. False if it is no longer safe to apply. */
+  function applyProposal(ctx: ExtensionContext): boolean {
+    const p = state.persisted.proposal;
+    if (!p) return false;
+    const cut = state.persisted.cut;
+    if (cut && p.snapshot && p.snapshot.prefixCount < cut.prefixCount) {
+      // Proposed before the checkpoint that is already applied: its summary covers less history.
+      state.persisted.proposal = null;
+      saveState(ctx);
+      ctx.ui?.notify?.("Proposed checkpoint predates the one already applied, so it was dropped.", "warning");
+      return false;
+    }
+    const { proposedAt: _a, tokensAtProposal: _t, floorAtProposal: _f, applyOnProposal: _o, announced: _n, ...job } = p;
+    state.persisted.proposal = null;
+    state.persisted.pendingCompaction = job;
+    saveState(ctx);
+    return true;
+  }
+
   // Apply the queued checkpoint NOW: record the cut boundary and let the
   // `context` hook do the elision from here on. No pi compaction entry is
   // written — the transcript file stays whole; the checkpoint is persisted in
@@ -791,10 +902,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   function applyQueuedCut(ctx: ExtensionContext, job: PendingCompaction): void {
     const { checkpoint, kvKeys, degraded } = renderCheckpoint(ctx, job);
 
-    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
-    const prefixCount = visibleMessageCount(branch);
-    const anchor = anchorOfBranch(branch);
-    if (prefixCount <= 0 || !anchor) {
+    const snap = job.snapshot ?? branchSnapshot(ctx);
+    if (!snap) {
       // Nothing to cut — an empty history. Drop the checkpoint and move on.
       state.persisted.pendingCompaction = null;
       state.lastActiveAt = Date.now();
@@ -805,7 +914,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
 
     const createdAt = new Date().toISOString();
-    state.persisted.cut = { checkpoint, prefixCount, anchorRole: anchor.role, anchorSample: anchor.sample, createdAt };
+    state.persisted.cut = { checkpoint, prefixCount: snap.prefixCount, anchorRole: snap.anchorRole, anchorSample: snap.anchorSample, createdAt };
     state.persisted.pendingCompaction = null;
     state.persisted.overBudgetTurns = 0;
     state.persisted.settleCompacted = true;
@@ -875,7 +984,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           !wakeActive() ||
           state.isBusy ||
           state.isCompacting ||
-          state.persisted.pendingCompaction
+          state.persisted.pendingCompaction ||
+          state.persisted.proposal
         ) {
           return;
         }
@@ -1121,24 +1231,32 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
       saveState(ctx);
 
-      state.persisted.pendingCompaction = {
-        summary: params.summary,
-        keepFirstTurns: Number.isFinite(Number(params.keepFirstTurns))
-          ? Number(params.keepFirstTurns)
-          : 1, // NaN/undefined → safe default (seed floor applies at render time)
-        continueAfter: params.continueAfter,
-        nextObjective: params.nextObjective,
-      };
-      saveState(ctx); // the queued checkpoint must survive a process restart
+      const applyNow = state.forceApplyNext;
+      state.forceApplyNext = false;
+      propose(
+        ctx,
+        {
+          summary: params.summary,
+          keepFirstTurns: Number.isFinite(Number(params.keepFirstTurns))
+            ? Number(params.keepFirstTurns)
+            : 1, // NaN/undefined → safe default (seed floor applies at render time)
+          continueAfter: params.continueAfter,
+          nextObjective: params.nextObjective,
+        },
+        applyNow,
+      );
 
       const errNote =
         memErrors.length > 0 ? ` (Memory warnings: ${memErrors.join("; ")})` : "";
+      const text = applyNow
+        ? `Checkpoint queued${errNote}. Do NOT call any more tools in this turn; conclude your response in 1 sentence so it applies at turn end.`
+        : `Checkpoint proposed${errNote}. It is NOT applied: your full context stays until the user approves it. Keep working normally and do not assume it has applied.`;
 
       return {
         content: [
           {
             type: "text",
-            text: `Compaction queued${errNote}. Do NOT call any more tools in this turn; conclude your response in 1 sentence so compaction can execute immediately.`,
+            text,
           },
         ],
         details: {},
@@ -1278,14 +1396,20 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const gateOver = overReclaimGate(ctx);
       let autoQueued = false;
       if (mins > 0 && !state.persisted.pendingCompaction && gateOver) {
-        state.persisted.pendingCompaction = {
+        const job: PendingCompaction = {
           summary:
             (typeof params.summary === "string" && params.summary.trim()) ||
             `Deferred ${mins}m for external events; history wiped to keep the sleeping prefix minimal. Resume state is in <working_memory>.`,
           keepFirstTurns: 1,
           continueAfter: false,
         };
-        autoQueued = true;
+        if (state.persisted.proposal) {
+          // The agent's own checkpoint wins its summary; the deferral only makes it apply.
+          state.persisted.proposal.applyOnProposal = true;
+        } else {
+          propose(ctx, job, true);
+          autoQueued = true;
+        }
       }
       state.persisted.wakeDeferredUntil = mins > 0 ? Date.now() + mins * 60_000 : 0;
       saveState(ctx);
@@ -1299,7 +1423,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                 ? "Wake deferral cleared — ticks resume on the next idle interval."
                 : autoQueued
                   ? `Prefix ${Math.round(tokens / 1000)}k is above the post-compact floor, so a shrink compaction was queued before the sleep (one planned bust, then a minimal prefix). Deferral set for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Conclude your response now — no further tool calls.`
-                  : `Wake ticks deferred for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Pass 0 to clear early.${state.persisted.pendingCompaction ? " Your self_compact will run first; the deferral holds after." : " Prefix is at the floor — evictions are cheap, any duration is safe."}`,
+                  : `Wake ticks deferred for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Pass 0 to clear early.${state.persisted.pendingCompaction ? " Your checkpoint will apply first; the deferral holds after." : " Prefix is at the floor — evictions are cheap, any duration is safe."}`,
           },
         ],
         details: {
@@ -1319,7 +1443,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     { value: "status", description: "Full state: budget bar, goal, anchor, KV store, timers" },
     { value: "budget", description: "Set/show budget ceiling as fraction of model window (0.3–0.95, default 0.65)" },
     { value: "wake", description: "Idle nudge: `once <minutes>` (default 45m: self-compact once per idle streak) or `every <minutes>` (opt-in repeating cron) | `off` (clears deferral)" },
-    { value: "settle", description: "Settle-time compaction poke: `on|off|show` (on by default)" },
+    { value: "settle", description: "Settle-time checkpoint proposal: `on|off|show` (off by default)" },
+    { value: "proposal", description: "Show the checkpoint the model proposed, with the cache numbers to decide on it" },
+    { value: "apply", description: "Apply the proposed checkpoint now" },
+    { value: "dismiss", description: "Drop the proposed checkpoint and keep the full context" },
+    { value: "policy", description: "When proposals apply: `ask` (you decide, default) | `cold` (apply when the cache has gone cold) | `always` | `show`" },
     { value: "goal", description: "Manage the session goal: show | set <text> | clear | reset | here | draft" },
     { value: "compact", description: "Ask the agent to compact right now" },
     { value: "help", description: "Show this help" },
@@ -1418,16 +1546,23 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  goal reset         Discard the current goal and re-seed from the branch at the next compaction.",
       "  goal here          Pin the latest user message as the goal.",
       "  goal draft         Ask the agent to propose a new goal; you approve before it lands.",
-      "  compact            Ask the agent to compact right now.",
+      "  compact            Ask the agent to checkpoint now and apply it at turn end.",
+      "  proposal           Show the proposed checkpoint and the cache numbers for deciding on it.",
+      "  apply              Apply the proposed checkpoint now.",
+      "  dismiss            Drop the proposed checkpoint; keep working uncompacted.",
+      "  policy ask|cold|always|show",
+      "                     ask (default): you decide. cold: apply once the KV cache has gone cold",
+      "                     (a cold cache re-reads the prefix anyway, so compacting then is cheap).",
+      "                     always: apply at turn end.",
       "  help               This help (also the default for bare /self-propagate).",
       "",
       "Notes",
       "  Default wake: one self-compact nudge after 45m idle (once per idle streak,",
       "  and only when the prefix is worth reclaiming). `wake every` is opt-in,",
       "  so Orca's own wake events stay in charge of ordinary idle activity.",
-      "  Settle poke (on by default): when a run settles, the agent is asked to",
-      "  self-compact if nothing is running in the background, so a chat that Orca",
-      "  tears down leaves a checkpoint. It fires once per incoming message; if the",
+      "  Settle poke (off by default; `settle on` to enable): when a run settles, the agent is",
+      "  asked to propose a checkpoint if nothing is running in the background. Nothing is applied",
+      "  until you approve it with `apply`, or the policy says so. It fires once per incoming message; if the",
       "  agent declines, the 45m idle nudge still applies as a second chance.",
       "  Goal edits take effect at the NEXT compaction; `compact` applies them now.",
       "  The agent can propose goal changes via goal_set once a goal is opted into,",
@@ -1442,7 +1577,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("self-propagate", {
     description:
-      "Self-propagation (compaction on by default; goal/wake opt-in): /self-propagate help | on [here] | off | reset | status | budget <0.3-0.95> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | compact",
+      "Self-propagation (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /self-propagate help | on [here] | off | reset | status | budget <0.3-0.95> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | compact | proposal | apply | dismiss | policy <ask|cold|always|show>",
     getArgumentCompletions: (prefix: string) => {
       const lower = prefix.toLowerCase();
       const firstSpace = lower.indexOf(" ");
@@ -1592,7 +1727,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         state.persisted.graceTurns = DEFAULT_GRACE_TURNS;
         state.persisted.keepAwakeMinutes = 0;
         state.persisted.idleCompactMinutes = DEFAULT_IDLE_COMPACT_MINUTES;
-        state.persisted.settleCompact = true;
+        state.persisted.settleCompact = false;
         state.persisted.settleNudgePending = false;
         state.persisted.settleCompacted = false;
         state.persisted.overBudgetTurns = 0;
@@ -1857,18 +1992,68 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         return;
       }
 
+      if (sub === "proposal") {
+        const p = state.persisted.proposal;
+        ctx.ui.notify(p ? decisionText(ctx, p) : "No checkpoint is proposed.", "info");
+        return;
+      }
+
+      if (sub === "apply") {
+        if (!state.persisted.proposal) {
+          ctx.ui.notify("No checkpoint is proposed.", "info");
+          return;
+        }
+        state.persisted.proposal.applyOnProposal = true;
+        if (!applyProposal(ctx)) return;
+        if (state.isBusy) {
+          ctx.ui.notify("Checkpoint will apply at the end of the current turn.", "info");
+        } else {
+          executeScheduledCompaction(ctx);
+        }
+        return;
+      }
+
+      if (sub === "dismiss") {
+        if (!state.persisted.proposal) {
+          ctx.ui.notify("No checkpoint is proposed.", "info");
+          return;
+        }
+        state.persisted.proposal = null;
+        saveState(ctx);
+        updateFooterStatus(ctx);
+        ctx.ui.notify("Proposed checkpoint dropped. Working uncompacted.", "info");
+        return;
+      }
+
+      if (sub === "policy") {
+        const mode = (parts[1] || "show").toLowerCase();
+        if (["ask", "cold", "always"].includes(mode)) {
+          state.persisted.policy = mode as "ask" | "cold" | "always";
+          saveState(ctx);
+          ctx.ui.notify(`Checkpoint policy: ${mode}.`, "info");
+          return;
+        }
+        if (mode === "show") {
+          ctx.ui.notify(`Checkpoint policy: ${state.persisted.policy}.`, "info");
+          return;
+        }
+        ctx.ui.notify("Usage: /self-propagate policy <ask|cold|always|show>", "warning");
+        return;
+      }
+
       if (sub === "compact") {
         if (!state.persisted.enabled) {
           ctx.ui.notify("Self-propagation is disabled for this session.", "warning");
           return;
         }
-        if (state.persisted.pendingCompaction || state.isCompacting) {
+        if (state.persisted.pendingCompaction || state.persisted.proposal || state.isCompacting) {
           ctx.ui.notify(
-            "A compaction is already queued — it will run at the end of the current turn.",
+            "A checkpoint is already queued or proposed — /self-propagate proposal to review, apply or dismiss it.",
             "info"
           );
           return;
         }
+        state.forceApplyNext = true;
         pi.sendUserMessage(
           `<force_compact reason="user">The user ran /self-propagate compact. Persist anything critical via memory_store, then call self_compact now (continueAfter: true unless you are meant to pause) so context is cleanly checkpointed — the current pinned context will be re-baked verbatim.</force_compact>`,
           { deliverAs: "steer" }
@@ -1914,6 +2099,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         "Self-propagation: a self_compact checkpoint queued before the restart was restored and will run at the next turn end.",
         "info"
       );
+    } else if (state.persisted.proposal) {
+      ctx.ui?.notify?.(
+        "Self-propagation: a checkpoint proposed before the restart was restored and is waiting for your decision. /self-propagate proposal to review, apply or dismiss.",
+        "info"
+      );
     }
   });
 
@@ -1921,6 +2111,19 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.latestCtx = ctx;
     state.isBusy = true;
     state.persisted.idleCompactWarned = false;
+    // Read the cache state BEFORE the clock moves: this is the moment the next request
+    // would have to re-read a cold prefix, so a cold-policy proposal applies now, before it is sent.
+    const coldNow = !cacheWarm().warm;
+    if (state.persisted.proposal && state.persisted.policy === "cold" && coldNow && !state.isCompacting) {
+      if (applyProposal(ctx)) {
+        state.isCompacting = true;
+        try {
+          applyQueuedCut(ctx, state.persisted.pendingCompaction!);
+        } finally {
+          state.isCompacting = false;
+        }
+      }
+    }
     state.lastActiveAt = Date.now();
     const prompt = (event as any)?.prompt;
     if (
@@ -2000,7 +2203,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     if (!state.persisted.enabled) return;
 
-    if (state.persisted.pendingCompaction && event.toolName !== "memory_store") {
+    if ((state.persisted.pendingCompaction || state.persisted.proposal?.applyOnProposal) && event.toolName !== "memory_store") {
       return {
         block: true,
         reason:
@@ -2092,15 +2295,26 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.lastActiveAt = Date.now();
     updateFooterStatus(ctx);
 
-    if (state.persisted.enabled && state.persisted.pendingCompaction) {
-      executeScheduledCompaction(ctx);
+    if (!state.persisted.enabled) return;
+    const p = state.persisted.proposal;
+    if (p) {
+      const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
+      if (p.applyOnProposal || hardLimit || state.persisted.policy === "always") {
+        if (applyProposal(ctx)) executeScheduledCompaction(ctx);
+      } else if (!p.announced) {
+        p.announced = true;
+        saveState(ctx);
+        ctx.ui?.notify?.(decisionText(ctx, p), "info");
+      }
+      return;
     }
+    if (state.persisted.pendingCompaction) executeScheduledCompaction(ctx);
   });
 
   pi.on("agent_settled", async (event, ctx) => {
     state.latestCtx = ctx;
     if (!state.persisted.enabled || !state.persisted.settleCompact) return;
-    if (event.aborted || state.isCompacting || state.persisted.pendingCompaction) return;
+    if (event.aborted || state.isCompacting || state.persisted.pendingCompaction || state.persisted.proposal) return;
     if (state.persisted.settleCompacted || state.persisted.settleNudgePending) return;
     state.persisted.settleNudgePending = true;
     saveState(ctx);
