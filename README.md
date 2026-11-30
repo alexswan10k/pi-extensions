@@ -9,7 +9,7 @@ Lambdasafe's Pi extensions, version-controlled here and installed as an ordinary
 | `extensions/workspace-swarm.ts` | One loopback HTTP hub per workspace: group chat + agent inspector at `http://127.0.0.1:<port>`, tools `send_swarm_message` / `swarm_status` / `get_swarm_history`. Details in [SWARM.md](SWARM.md). |
 | `extensions/ringfence.ts` | Default-deny guardrail around `ctx.cwd`: blocks file/shell calls that escape the workspace, touch `$HOME`, or do machine-wide/destructive things, and tells the model to log the need to `user_request.txt`. Optionally has a model read every shell command first (see below). Not a security boundary. Escape hatch: `RINGFENCE=off`. |
 | `extensions/ask-jev.ts` | Tool `ask_jev`: cheap yes/no, pick-one and rate judgements from the local LM Studio **decision model**, one pass over many files/images. |
-| `extensions/self-propagate.ts` | Agent-authored context self-compaction, **on by default**: effective budget is 65% of the model window (5-tier alerts, 2 grace turns, then a hard tool lock), and the agent writes its own checkpoint summary plus persistent KV working memory instead of losing the thread. Tools `self_compact` / `memory_store` are always active; `goal_set` / `wake_defer` appear only after opt-in. Command `/self-propagate` (bare = help + current state; subcommands `on [here]`, `off`, `reset`, `status`, `budget`, `wake <once|every> <minutes>`, `wake off`, `goal [show|set|clear|reset|here|draft]`, `compact`, `help`, with tab-completion). No goal is created by default — `on here` or `goal set|here|reset` opts in, and the agent can only propose changes via user-approved `goal_set`. The idle watchdog sends **one** self-compact nudge after 45 minutes (only when the prefix is reclaimable); the repeating `wake every` cron is opt-in, so Orca bots keep their own wake events. Writes `.pi/memory/<session>.json` under the session cwd. Architecture in [extensions/self-propagate.md](extensions/self-propagate.md). |
+| `extensions/waypoint.ts` | Agent-authored context self-compaction, **on by default**: effective budget is 65% of the model window (5-tier alerts, 2 grace turns, then a hard tool lock), and the agent writes its own checkpoint summary plus persistent KV working memory instead of losing the thread. Tools `checkpoint` / `memory_store` are always active; `goal_set` / `wake_defer` appear only after opt-in. Command `/waypoint` (bare = help + current state; subcommands `on [here]`, `off`, `reset`, `status`, `budget`, `wake <once|every> <minutes>`, `wake off`, `goal [show|set|clear|reset|here|draft]`, `compact`, `help`, with tab-completion). No goal is created by default — `on here` or `goal set|here|reset` opts in, and the agent can only propose changes via user-approved `goal_set`. The idle watchdog sends **one** self-compact nudge after 45 minutes (only when the prefix is reclaimable); the repeating `wake every` cron is opt-in, so Orca bots keep their own wake events. Writes `.pi/memory/<session>.json` under the session cwd. Architecture in [extensions/waypoint.md](extensions/waypoint.md). |
 | `extensions/dynamic-model-picker.ts` | On plain startup, switches to the loaded model with the biggest parameter count across local servers (Unsloth Studio and LM Studio out of the box, plus generic OpenAI-compatible sources). Also registers `dynamic/auto`, a virtual model that re-runs the selection on every request. Config `~/.pi/agent/dynamic-model-picker.json`. |
 
 Zero runtime dependencies — all five use only `node:*` plus the host-provided
@@ -36,7 +36,7 @@ There are two different things you might want, and they use different settings:
 
 Install the package from the public repo, then narrow the resulting entry to a
 single path. Swap `ringfence` for the one you want (`workspace-swarm`,
-`ringfence`, `ask-jev`, `self-propagate`):
+`ringfence`, `ask-jev`, `waypoint`):
 
 ```bash
 pi install git:github.com/alexswan10k/pi-extensions
@@ -104,10 +104,10 @@ Only `ask-jev`:
 { "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/ask-jev.ts"] }
 ```
 
-Only `self-propagate`:
+Only `waypoint`:
 
 ```json
-{ "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/self-propagate.ts"] }
+{ "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/waypoint.ts"] }
 ```
 
 Only `dynamic-model-picker`:
@@ -116,7 +116,7 @@ Only `dynamic-model-picker`:
 { "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/dynamic-model-picker.ts"] }
 ```
 
-To list more than one, add more paths (`["extensions/ask-jev.ts", "extensions/self-propagate.ts"]`).
+To list more than one, add more paths (`["extensions/ask-jev.ts", "extensions/waypoint.ts"]`).
 To load nothing, use `[]`.
 
 ### Just one extension, from a local clone
@@ -131,7 +131,7 @@ git clone https://github.com/alexswan10k/pi-extensions ~/pi-extensions
 ```
 
 ```json
-{ "source": "~/pi-extensions", "extensions": ["extensions/self-propagate.ts"] }
+{ "source": "~/pi-extensions", "extensions": ["extensions/waypoint.ts"] }
 ```
 
 or the unfiltered everything-from-disk install the CLI writes for you:
@@ -166,7 +166,7 @@ in a project, run `pi config --local` and toggle, or hand-write `.pi/settings.js
 with the same filtered entry shown above — the shape is identical, only the file moves:
 
 ```json
-{ "packages": [ { "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/self-propagate.ts"] } ] }
+{ "packages": [ { "source": "git:github.com/alexswan10k/pi-extensions", "extensions": ["extensions/waypoint.ts"] } ] }
 ```
 
 Git sources are identified by repo URL (ignoring the ref), so a global and a project
@@ -182,7 +182,7 @@ backup of `settings.json` each time and a `git ls-remote` freshness check:
 ```bash
 bin/pi-extensions                  # list extensions, what loads, and package freshness
 bin/pi-extensions install all      # drop the filter (equivalent to plain pi install)
-bin/pi-extensions install self-propagate
+bin/pi-extensions install waypoint
 bin/pi-extensions uninstall ringfence
 bin/pi-extensions -l install all   # project-scoped (.pi/settings.json)
 ```

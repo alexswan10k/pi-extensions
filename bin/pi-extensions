@@ -4,7 +4,7 @@
 #
 #   bin/pi-extensions                     list everything: what loads, what's stale
 #   bin/pi-extensions install all         load every extension (drop any filter)
-#   bin/pi-extensions install self-propagate
+#   bin/pi-extensions install waypoint
 #   bin/pi-extensions install ask-jev ringfence
 #   bin/pi-extensions uninstall ringfence   everything except ringfence keeps loading
 #   bin/pi-extensions uninstall all         remove the package entry entirely
@@ -12,7 +12,7 @@
 #   bin/pi-extensions --agent-dir DIR …     override ~/.pi/agent (testing)
 #
 # Names are the extension file basenames: workspace-swarm, ringfence, ask-jev,
-# self-propagate, dynamic-model-picker. "extensions/x.ts" and "x.ts" are accepted too.
+# waypoint, dynamic-model-picker. "extensions/x.ts" and "x.ts" are accepted too.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -61,7 +61,7 @@ const DESCRIPTIONS = {
   "workspace-swarm": "HTTP group chat / agent bus per workspace",
   "ringfence": "Default-deny guardrail around the workspace",
   "ask-jev": "Yes/no, pick-one and rate judgements from the local LM Studio decision model",
-  "self-propagate": "Agent-authored context self-compaction + KV working memory (/self-propagate)",
+  "waypoint": "Agent-authored context self-compaction + KV working memory (/waypoint)",
   "dynamic-model-picker": "Startup model choice from loaded models on Unsloth / LM Studio / OpenAI-compatible servers",
 };
 const PATH_OF = (n) => `extensions/${n}.ts`;

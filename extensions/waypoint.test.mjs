@@ -1,6 +1,6 @@
-// node extensions/self-propagate.test.mjs
-// Durability of self-propagate state across process restarts. Phase 1 runs a
-// "session" that enables the extension, stores KV notes, queues a self_compact
+// node extensions/waypoint.test.mjs
+// Durability of waypoint state across process restarts. Phase 1 runs a
+// "session" that enables the extension, stores KV notes, queues a checkpoint
 // checkpoint and mutates budget/idle/grace state; phase 2 boots a fresh
 // extension instance against the same workspace and asserts everything —
 // including the queued checkpoint — is restored and enforced. No pi, no model.
@@ -11,7 +11,7 @@ import path from "node:path";
 
 const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "sp-"));
 fs.mkdirSync(path.join(dir, ".pi", "memory"), { recursive: true }); // legacy-state tests write here
-const mod = await import("./self-propagate.ts");
+const mod = await import("./waypoint.ts");
 
 const BRANCH = [
 	{ id: "e1", type: "message", message: { role: "user", content: "build the daemon" } },
@@ -70,7 +70,7 @@ function boot(sessionId, { tokens = 1000, branch: given, model, window } = {}) {
 	mod.default(pi);
 	const memoryFile = path.join(dir, ".pi", "memory", `${sessionId}.json`); // legacy location, for migration tests
 	const readMemory = () => {
-		const e = [...branch].reverse().find((x) => x.type === "custom" && x.customType === "self_propagate_state");
+		const e = [...branch].reverse().find((x) => x.type === "custom" && x.customType === "waypoint_state");
 		return e ? JSON.parse(JSON.stringify(e.data)) : {};
 	};
 	return { ctx, tools, commands, events, notifyLog, sent, activeTools, memoryFile, readMemory, confirmQueue, confirmCalls, selectQueue, inputQueue };
@@ -81,7 +81,7 @@ const notified = (s) => s.notifyLog.join("\n---\n");
 // ---- Phase 1: a session does work and is then "killed" mid-crisis -------------
 const s1 = boot("sess-a");
 await s1.events.session_start({}, s1.ctx);
-assert.equal(s1.activeTools.includes("self_compact"), true, "compaction tools active by default");
+assert.equal(s1.activeTools.includes("checkpoint"), true, "compaction tools active by default");
 assert.equal(s1.activeTools.includes("memory_store"), true, "memory tool active by default");
 assert.equal(s1.activeTools.includes("goal_set"), false, "goal tool hidden until goal opt-in");
 assert.equal(s1.activeTools.includes("wake_defer"), true, "deferral tool active with the default idle nudge");
@@ -90,14 +90,14 @@ assert.equal(s1.readMemory().budgetTokens, null, "default ceiling is window minu
 assert.equal(s1.readMemory().keepAwakeMinutes, 0, "repeating wake cron off by default");
 assert.equal(s1.readMemory().idleCompactMinutes, 45, "one idle self-compact nudge after 45m by default");
 assert.equal(s1.readMemory().goalSeedRequested, false, "no goal by default");
-assert.ok(globalThis.__pi_self_propagate_timer_v1__, "idle-nudge watchdog installed by default");
+assert.ok(globalThis.__pi_waypoint_timer_v1__, "idle-nudge watchdog installed by default");
 
 // The original flow applies checkpoints at turn end. That is now an explicit policy, so phase 1 sets it.
-await s1.commands["self-propagate"].handler("checkpoint policy always", s1.ctx);
-await s1.commands["self-propagate"].handler("on here", s1.ctx);
-await s1.commands["self-propagate"].handler("budget 70k", s1.ctx);
-await s1.commands["self-propagate"].handler("wake once 10", s1.ctx);
-await s1.commands["self-propagate"].handler("wake every 5", s1.ctx);
+await s1.commands["waypoint"].handler("checkpoint policy always", s1.ctx);
+await s1.commands["waypoint"].handler("on here", s1.ctx);
+await s1.commands["waypoint"].handler("budget 70k", s1.ctx);
+await s1.commands["waypoint"].handler("wake once 10", s1.ctx);
+await s1.commands["waypoint"].handler("wake every 5", s1.ctx);
 assert.equal(s1.activeTools.includes("goal_set"), true, "goal_set declared after opt-in");
 const memGoal = s1.readMemory();
 assert.equal(memGoal.pinnedContext?.source, "seed", "goal seeded at enable time");
@@ -107,7 +107,7 @@ const upsert = { action: "upsert", key: "goal", title: "Goal", body: "build the 
 await s1.tools.memory_store.execute("t1", upsert, undefined, undefined, s1.ctx);
 await s1.tools.memory_store.execute("t2", { action: "upsert", key: "arch", title: "Arch", body: "single process, unix socket" }, undefined, undefined, s1.ctx);
 
-await s1.tools.self_compact.execute("t3", {
+await s1.tools.checkpoint.execute("t3", {
 	summary: "daemon scaffold done; watchdog next",
 	keepFirstTurns: 0, // below the floor: must be clamped at extraction time
 	continueAfter: false,
@@ -128,7 +128,7 @@ assert.equal(mem.proposal?.keepFirstTurns, 0, "raw keepFirstTurns stored; floor 
 // ---- Phase 2: fresh process resumes the same session --------------------------
 const s2 = boot("sess-a", { tokens: 95000 }); // 95000/70000 = 136% of ceiling
 await s2.events.session_start({}, s2.ctx);
-assert.equal(s2.activeTools.includes("self_compact"), true, "self_compact re-declared after restart");
+assert.equal(s2.activeTools.includes("checkpoint"), true, "checkpoint re-declared after restart");
 assert.equal(s2.activeTools.includes("memory_store"), true, "memory_store re-declared after restart");
 assert.equal(s2.activeTools.includes("goal_set"), true, "goal_set re-declared after restart");
 assert.match(notified(s2), /restored/i, "restart notice about the queued checkpoint");
@@ -140,14 +140,14 @@ assert.match(list.content[0].text, /arch/, "KV entry 'arch' survived restart");
 
 // Budget directive is delivered as a custom message, never as volatile head bytes
 const beforeOut = await s2.events.before_agent_start({ systemPrompt: "base" }, s2.ctx);
-assert.match(beforeOut.systemPrompt, /Self-Propagation & Context Protocol/, "static protocol present in head");
+assert.match(beforeOut.systemPrompt, /Waypoint & Context Protocol/, "static protocol present in head");
 assert.doesNotMatch(beforeOut.systemPrompt, /CRITICAL CONTEXT ALERT/, "volatile budget text kept out of the cached head");
 assert.doesNotMatch(beforeOut.systemPrompt, /No session goal set/, "goal nudge not emitted once a goal exists");
 assert.match(beforeOut.message?.content ?? "", /CRITICAL CONTEXT ALERT/, "over-budget directive delivered as a message after restart");
 assert.equal(s2.readMemory().overBudgetTurns, 1, "grace counter persisted");
 
 // Status reflects restored state
-await s2.commands["self-propagate"].handler("status", s2.ctx);
+await s2.commands["waypoint"].handler("status", s2.ctx);
 const statusOut = notified(s2);
 assert.match(statusOut, /ENABLED/, "status: enabled restored");
 assert.match(statusOut, /ceiling override/, "status bar uses restored ceiling override");
@@ -161,7 +161,7 @@ const proposalTool = await toolCall(s2, "bash");
 assert.notEqual(proposalTool?.block, true, "a restored proposal does not block tools");
 
 // `compact` no-ops while a checkpoint is pending (its force path is asserted after agent_end)
-await s2.commands["self-propagate"].handler("checkpoint now", s2.ctx);
+await s2.commands["waypoint"].handler("checkpoint now", s2.ctx);
 assert.match(notified(s2), /already queued/i, "compact reports the pending checkpoint instead of steering");
 
 // Checkpoint composition is verified through the elision itself: agent_end
@@ -174,10 +174,10 @@ const applyCut = async (s) => {
 };
 
 // ---- Episode A: the pre-existing queued checkpoint (goal override first) ---
-await s2.commands["self-propagate"].handler("goal set ALWAYS RUN THE FOO TESTS BEFORE DONE", s2.ctx);
-await s2.commands["self-propagate"].handler("goal show", s2.ctx);
+await s2.commands["waypoint"].handler("goal set ALWAYS RUN THE FOO TESTS BEFORE DONE", s2.ctx);
+await s2.commands["waypoint"].handler("goal show", s2.ctx);
 assert.match(notified(s2), /ALWAYS RUN THE FOO TESTS/, "goal show reflects the user override");
-await s2.commands["self-propagate"].handler("status", s2.ctx);
+await s2.commands["waypoint"].handler("status", s2.ctx);
 assert.match(notified(s2), /custom \(user/, "status reports a custom user pin");
 
 // agent_end applies the restored checkpoint as a cut
@@ -214,7 +214,7 @@ const unblocked = await toolCall(s2, "bash");
 assert.equal(unblocked?.block, undefined, "tools unblocked after checkpoint executed");
 
 // Compact-command: user forces a checkpoint request (steer); not blocked by empty queue
-await s2.commands["self-propagate"].handler("checkpoint now", s2.ctx);
+await s2.commands["waypoint"].handler("checkpoint now", s2.ctx);
 assert.match(s2.sent.at(-1).msg, /force_compact/, "compact sends a force_compact steer");
 // clear the queue bookkeeping — no checkpoint is pending right now
 assert.equal(s2.readMemory().pendingCompaction, null);
@@ -231,62 +231,62 @@ assert.equal(approved.details?.applied, true, "approved rewrite reports applied"
 assert.equal(s2.readMemory().pinnedContext?.source, "agent", "agent rewrite persisted with source=agent");
 assert.equal(s2.readMemory().pinnedContext?.text, "AGENT MANDATE V2");
 
-await s2.tools.self_compact.execute("t10", { summary: "checkpoint after agent rewrite", continueAfter: false }, undefined, undefined, s2.ctx);
+await s2.tools.checkpoint.execute("t10", { summary: "checkpoint after agent rewrite", continueAfter: false }, undefined, undefined, s2.ctx);
 const cutB = await applyCut(s2);
 assert.match(cutB.checkpoint, /AGENT MANDATE V2/, "agent goal baked into the checkpoint");
 assert.doesNotMatch(cutB.checkpoint.split("</pinned_context>")[0], /ALWAYS RUN THE FOO TESTS/, "user override replaced by the approved agent goal");
 
 // ---- Episode C: goal clear renders the empty marker ------------------------
-await s2.commands["self-propagate"].handler("goal clear", s2.ctx);
-await s2.tools.self_compact.execute("t11", { summary: "checkpoint after clear", continueAfter: false }, undefined, undefined, s2.ctx);
+await s2.commands["waypoint"].handler("goal clear", s2.ctx);
+await s2.tools.checkpoint.execute("t11", { summary: "checkpoint after clear", continueAfter: false }, undefined, undefined, s2.ctx);
 const cutC = await applyCut(s2);
 assert.doesNotMatch(cutC.checkpoint, /<pinned_context/, "cleared goal renders no block at all");
 
 // ---- Episode D: goal reset re-seeds from the branch -------------------------
-await s2.commands["self-propagate"].handler("goal reset", s2.ctx);
+await s2.commands["waypoint"].handler("goal reset", s2.ctx);
 assert.equal(s2.readMemory().pinnedContext, null, "goal reset returns to unseeded state");
-await s2.tools.self_compact.execute("t12", { summary: "checkpoint after reset", continueAfter: false }, undefined, undefined, s2.ctx);
+await s2.tools.checkpoint.execute("t12", { summary: "checkpoint after reset", continueAfter: false }, undefined, undefined, s2.ctx);
 const cutD = await applyCut(s2);
 assert.match(cutD.checkpoint, /also add a watchdog/, "reset re-seeds from the branch");
 
 // ---- Episode E: pin here pins the latest user message verbatim --------------
-await s2.commands["self-propagate"].handler("goal here", s2.ctx);
+await s2.commands["waypoint"].handler("goal here", s2.ctx);
 assert.equal(s2.readMemory().pinnedContext?.source, "user", "goal here stores a user goal");
 assert.match(s2.readMemory().pinnedContext?.text ?? "", /watchdog/, "goal here captured the latest user message");
 assert.match(s2.readMemory().pinnedContext?.text ?? "", /\[Goal pinned from the current user message\]/, "goal here tags its provenance");
 
 // ---- Phase 3: corrupt memory file degrades to safe defaults --------------------
 // a newest state entry with no usable fields: restores to defaults, as a corrupt file did
-branches.get("sess-a").push({ type: "custom", customType: "self_propagate_state", data: "not state", id: "corrupt", parentId: null });
+branches.get("sess-a").push({ type: "custom", customType: "waypoint_state", data: "not state", id: "corrupt", parentId: null });
 const s3 = boot("sess-a");
 await s3.events.session_start({}, s3.ctx);
 const s3out = notified(s3);
 assert.doesNotMatch(s3out, /restored/, "corrupt file: nothing restored");
-assert.equal(s3.activeTools.includes("self_compact"), true, "corrupt file: compaction falls back to on");
+assert.equal(s3.activeTools.includes("checkpoint"), true, "corrupt file: compaction falls back to on");
 assert.equal(s3.activeTools.includes("goal_set"), false, "corrupt file: goal stays opt-in");
 
 // ---- Phase 4: a different session does not see this session's state ------------
 const s4 = boot("sess-b");
 await s4.events.session_start({}, s4.ctx);
 assert.equal(fs.existsSync(path.join(dir, ".pi", "memory", "sess-b.json")), false, "other sessions get no reuse of this session's memory file");
-await s4.commands["self-propagate"].handler("checkpoint now", s4.ctx);
+await s4.commands["waypoint"].handler("checkpoint now", s4.ctx);
 assert.match(s4.sent.at(-1).msg, /force_compact/, "compact works by default, no opt-in needed");
-await s4.commands["self-propagate"].handler("goal", s4.ctx);
+await s4.commands["waypoint"].handler("goal", s4.ctx);
 assert.match(notified(s4), /No goal set/i, "goal reports none by default instead of refusing");
-await s4.commands["self-propagate"].handler("off", s4.ctx);
-await s4.commands["self-propagate"].handler("checkpoint now", s4.ctx);
+await s4.commands["waypoint"].handler("off", s4.ctx);
+await s4.commands["waypoint"].handler("checkpoint now", s4.ctx);
 assert.match(notified(s4), /disabled/i, "compact refuses while disabled");
-await s4.commands["self-propagate"].handler("goal", s4.ctx);
+await s4.commands["waypoint"].handler("goal", s4.ctx);
 assert.match(notified(s4), /disabled/i, "goal refuses while disabled");
-await s4.commands["self-propagate"].handler("on", s4.ctx);
+await s4.commands["waypoint"].handler("on", s4.ctx);
 const list4 = await s4.tools.memory_store.execute("l4", { action: "list" }, undefined, undefined, s4.ctx);
 assert.match(list4.content[0].text, /empty/i, "fresh session starts with an empty KV store");
 
 // ---- Phase 5: minPinnedTurns below the floor in storage is clamped on load ------
-branches.get("sess-a").push({ type: "custom", customType: "self_propagate_state", data: { enabled: true, minPinnedTurns: 0, budgetRatio: 0.85, goalSeedRequested: true, pinnedContext: { text: 42, source: 9, updatedAt: 5 } }, id: "p5", parentId: null });
+branches.get("sess-a").push({ type: "custom", customType: "waypoint_state", data: { enabled: true, minPinnedTurns: 0, budgetRatio: 0.85, goalSeedRequested: true, pinnedContext: { text: 42, source: 9, updatedAt: 5 } }, id: "p5", parentId: null });
 const s5 = boot("sess-a");
 await s5.events.session_start({}, s5.ctx); // must not crash; malformed pinnedContext loads as unseeded
-await s5.commands["self-propagate"].handler("status", s5.ctx);
+await s5.commands["waypoint"].handler("status", s5.ctx);
 assert.match(notified(s5), /seed pending \(floor 1 turn/, "minPinnedTurns=0 loads as floor 1; malformed goal drops to unseeded");
 
 // ---- Phase 6: dead anchor still yields a seed (root fallback, with a warning) ---
@@ -325,14 +325,14 @@ const s8 = boot("sess-goal");
 s8.selectQueue.push("edit");
 s8.inputQueue.push("EDITED GOAL TEXT");
 await s8.events.session_start({}, s8.ctx);
-await s8.commands["self-propagate"].handler("on here", s8.ctx);
+await s8.commands["waypoint"].handler("on here", s8.ctx);
 assert.equal(s8.readMemory().pinnedContext?.text, "EDITED GOAL TEXT", "edit flow stores the edited goal");
 assert.equal(s8.readMemory().pinnedContext?.source, "user", "edited goal is a user goal");
 
 const s9 = boot("sess-skip");
 s9.selectQueue.push("skip");
 await s9.events.session_start({}, s9.ctx);
-await s9.commands["self-propagate"].handler("on here", s9.ctx);
+await s9.commands["waypoint"].handler("on here", s9.ctx);
 assert.equal(s9.readMemory().pinnedContext, null, "skip leaves no goal at all");
 assert.equal(s9.readMemory().goalSeedRequested, false, "skip never re-seeds lazily");
 const skipOut = await s9.events.before_agent_start({ systemPrompt: "base" }, s9.ctx);
@@ -342,9 +342,9 @@ assert.doesNotMatch(skipOut.systemPrompt, /No session goal set/, "skip disables 
 fs.writeFileSync(path.join(dir, ".pi", "memory", "sess-fail.json"), JSON.stringify({ enabled: true }));
 const s10 = boot("sess-fail");
 await s10.events.session_start({}, s10.ctx);
-await s10.commands["self-propagate"].handler("checkpoint policy always", s10.ctx);
+await s10.commands["waypoint"].handler("checkpoint policy always", s10.ctx);
 assert.equal(s10.activeTools.includes("wake_defer"), true, "wake_defer declared with the default 45m idle nudge");
-await s10.tools.self_compact.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false }, undefined, undefined, s10.ctx);
+await s10.tools.checkpoint.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false }, undefined, undefined, s10.ctx);
 assert.equal(s10.readMemory().proposal?.summary, "mid-flight checkpoint", "checkpoint proposed at tool time");
 await s10.events.agent_end({}, s10.ctx);
 assert.equal(s10.readMemory().pendingCompaction, null, "checkpoint applied at turn end");
@@ -360,21 +360,21 @@ assert.match(failElided.messages[0].summary, /mid-flight checkpoint/, "checkpoin
 // ---- Phase 10: wake deferral ---------------------------------------------------
 const s11 = boot("sess-defer");
 await s11.events.session_start({}, s11.ctx);
-await s11.commands["self-propagate"].handler("on", s11.ctx);
-await s11.commands["self-propagate"].handler("wake every 5", s11.ctx);
+await s11.commands["waypoint"].handler("on", s11.ctx);
+await s11.commands["waypoint"].handler("wake every 5", s11.ctx);
 await s11.tools.wake_defer.execute("d1", { minutes: 30 }, undefined, undefined, s11.ctx);
 assert.ok(s11.readMemory().wakeDeferredUntil > Date.now() + 29 * 60_000, "deferral persisted");
 const d1res = await s11.tools.wake_defer.execute("d1b", { minutes: 30 }, undefined, undefined, s11.ctx);
 assert.equal(d1res.details.autoCompaction, undefined, "prefix at the floor => no auto-compaction");
 assert.equal(s11.readMemory().pendingCompaction, null, "at-floor deferral queues nothing");
 assert.match(d1res.content[0].text, /deferred for 30m/, "deferral reports the requested minutes");
-await s11.commands["self-propagate"].handler("status", s11.ctx);
+await s11.commands["waypoint"].handler("status", s11.ctx);
 assert.match(notified(s11), /deferred 30m/, "status reports the deferral");
 await s11.tools.wake_defer.execute("d2", { minutes: 0 }, undefined, undefined, s11.ctx);
 assert.equal(s11.readMemory().wakeDeferredUntil, 0, "minutes 0 clears the deferral");
 await s11.tools.wake_defer.execute("d3", { minutes: 20 }, undefined, undefined, s11.ctx);
 assert.ok(s11.readMemory().wakeDeferredUntil > Date.now(), "deferral re-set for the config test");
-await s11.commands["self-propagate"].handler("wake every 15", s11.ctx);
+await s11.commands["waypoint"].handler("wake every 15", s11.ctx);
 assert.equal(s11.readMemory().wakeDeferredUntil, 0, "explicit user wake config clears the deferral");
 
 // A 150m request applies IN FULL (no cap): at the floor, any sleep is cheap.
@@ -392,8 +392,8 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
 {
   // Big prefix: 28k tokens vs the 15k bootstrap floor => gate = 25k => over.
   const s13 = boot("s13b", { tokens: 28000 });
-  await s13.commands["self-propagate"].handler("on", s13.ctx);
-  await s13.commands["self-propagate"].handler("budget 50k", s13.ctx); // headroom so 28k < ceiling
+  await s13.commands["waypoint"].handler("on", s13.ctx);
+  await s13.commands["waypoint"].handler("budget 50k", s13.ctx); // headroom so 28k < ceiling
   await s13.tools.wake_defer.execute("g1", { minutes: 300, summary: "waiting for the CI run to finish" }, undefined, undefined, s13.ctx);
   const m13 = s13.readMemory();
   assert.ok(m13.wakeDeferredUntil > Date.now() + 290 * 60_000, "the 300m deferral the model asked for is honored in full");
@@ -402,10 +402,10 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
   assert.match(m13.proposal.summary, /waiting for the CI run/, "the agent's own summary is used for the checkpoint");
 
   // The agent that compacted FIRST (continueAfter: true) defers as-is: its summary wins.
-  await s13.tools.self_compact.execute("g2", { summary: "deliberate checkpoint: step 2 done", continueAfter: true }, undefined, undefined, s13.ctx);
+  await s13.tools.checkpoint.execute("g2", { summary: "deliberate checkpoint: step 2 done", continueAfter: true }, undefined, undefined, s13.ctx);
   const d = await s13.tools.wake_defer.execute("g3", { minutes: 120 }, undefined, undefined, s13.ctx);
   const m13b = s13.readMemory();
-  assert.match(m13b.proposal.summary, /deliberate checkpoint/, "the agent's own self_compact summary is preserved");
+  assert.match(m13b.proposal.summary, /deliberate checkpoint/, "the agent's own checkpoint summary is preserved");
   assert.equal(m13b.proposal.continueAfter, true, "the agent chose to continue after its shrink");
   assert.ok(m13b.wakeDeferredUntil > Date.now() + 110 * 60_000, "and the deferral still holds for the full request");
   assert.equal(d.details.autoCompaction, undefined, "no second compaction overwrites the first");
@@ -414,8 +414,8 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
 // ---- Phase 11: the protocol head states the numeric ceiling, byte-stably --------
 const s12 = boot("sess-ceiling", { model: { contextWindow: 200000 } });
 await s12.events.session_start({}, s12.ctx);
-await s12.commands["self-propagate"].handler("on", s12.ctx);
-await s12.commands["self-propagate"].handler("budget 50k", s12.ctx);
+await s12.commands["waypoint"].handler("on", s12.ctx);
+await s12.commands["waypoint"].handler("budget 50k", s12.ctx);
 const p1 = await s12.events.before_agent_start({ systemPrompt: "base" }, s12.ctx);
 const p2 = await s12.events.before_agent_start({ systemPrompt: "base" }, s12.ctx);
 assert.equal(p1.systemPrompt, p2.systemPrompt, "protocol head is byte-stable turn to turn");
@@ -427,7 +427,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 // ---- Phase 10c — legacy memory file (no floor field) still gates correctly ----
 {
   const s14 = boot("s14b", { tokens: 28000 });
-  await s14.commands["self-propagate"].handler("on", s14.ctx);
+  await s14.commands["waypoint"].handler("on", s14.ctx);
   const legacy = s14.readMemory();
   delete legacy.cacheFloorTokens; // simulate a file written by pre-floor code
   fs.writeFileSync(s14.memoryFile, JSON.stringify(legacy));
@@ -441,14 +441,14 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 {
   const s = boot("sess-off");
   await s.events.session_start({}, s.ctx);
-  await s.commands["self-propagate"].handler("checkpoint policy always", s.ctx);
-  await s.tools.self_compact.execute("o1", { summary: "off/on elision", continueAfter: false }, undefined, undefined, s.ctx);
+  await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
+  await s.tools.checkpoint.execute("o1", { summary: "off/on elision", continueAfter: false }, undefined, undefined, s.ctx);
   await s.events.agent_end({}, s.ctx);
   const msgs = BRANCH.map((e) => e.message);
   assert.equal((await s.events.context({ messages: msgs }, s.ctx)).messages.length, 1, "active cut elides history");
-  await s.commands["self-propagate"].handler("off", s.ctx);
+  await s.commands["waypoint"].handler("off", s.ctx);
   assert.equal(await s.events.context({ messages: msgs }, s.ctx), undefined, "/off stops the elision (hook no-ops)");
-  await s.commands["self-propagate"].handler("on", s.ctx);
+  await s.commands["waypoint"].handler("on", s.ctx);
   assert.equal((await s.events.context({ messages: msgs }, s.ctx)).messages.length, 1, "/on restores the persisted cut");
 }
 
@@ -476,12 +476,12 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 {
   const s = boot("sess-rewake");
   await s.events.session_start({}, s.ctx);
-  await s.commands["self-propagate"].handler("off", s.ctx);
+  await s.commands["waypoint"].handler("off", s.ctx);
   assert.equal(s.readMemory().enabled, false, "off disables");
-  await s.commands["self-propagate"].handler("wake once 10", s.ctx);
+  await s.commands["waypoint"].handler("wake once 10", s.ctx);
   assert.equal(s.readMemory().enabled, true, "wake once re-enables compaction");
   assert.equal(s.activeTools.includes("wake_defer"), true, "deferral tool comes back with it");
-  await s.commands["self-propagate"].handler("goal set KEEP THIS", s.ctx);
+  await s.commands["waypoint"].handler("goal set KEEP THIS", s.ctx);
   assert.equal(s.activeTools.includes("goal_set"), true, "goal opt-in activates goal_set");
   s.confirmQueue.push(true);
   await s.tools.goal_set.execute("c1", { text: "", reason: "no longer needed" }, undefined, undefined, s.ctx);
@@ -500,7 +500,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   }));
   const s = boot("sess-reset");
   await s.events.session_start({}, s.ctx);
-  await s.commands["self-propagate"].handler("reset", s.ctx);
+  await s.commands["waypoint"].handler("reset", s.ctx);
   const m = s.readMemory();
   assert.equal(m.enabled, true, "reset re-enables");
   assert.equal(m.budgetTokens, null, "reset applies the default ceiling");
@@ -522,12 +522,12 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   assert.equal(s.readMemory().settleCompacted, false, "no compaction recorded at boot");
 
   // One-liner to turn it on for this session
-  await s.commands["self-propagate"].handler("settle on", s.ctx);
+  await s.commands["waypoint"].handler("settle on", s.ctx);
   assert.equal(s.readMemory().settleCompact, true, "settle on persists");
   await s.events.agent_settled({ aborted: false }, s.ctx);
   assert.equal(s.sent.length, 1, "one poke at settle");
   assert.match(s.sent[0].msg, /settle_compact_poke/, "poke carries the marker tag");
-  assert.match(s.sent[0].msg, /self_compact/, "poke asks the agent to compact");
+  assert.match(s.sent[0].msg, /checkpoint/, "poke asks the agent to compact");
   assert.match(s.sent[0].msg, /background/, "poke tells the agent to check background work");
   assert.equal(s.readMemory().settleNudgePending, true, "latch persisted after poke");
 
@@ -547,18 +547,18 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   await s.events.agent_settled({ aborted: true }, s.ctx);
   assert.equal(s.sent.length, 2, "aborted runs are not poked");
 
-  await s.commands["self-propagate"].handler("settle off", s.ctx);
+  await s.commands["waypoint"].handler("settle off", s.ctx);
   assert.equal(s.readMemory().settleCompact, false, "settle switch persists off");
   await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "real request" }, s.ctx);
   await s.events.agent_settled({ aborted: false }, s.ctx);
   assert.equal(s.sent.length, 2, "no poke while switched off");
 
-  await s.commands["self-propagate"].handler("settle on", s.ctx);
+  await s.commands["waypoint"].handler("settle on", s.ctx);
   await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "real request" }, s.ctx);
   await s.events.agent_settled({ aborted: false }, s.ctx);
   assert.equal(s.sent.length, 3, "settle on restores the poke");
 
-  await s.commands["self-propagate"].handler("off", s.ctx);
+  await s.commands["waypoint"].handler("off", s.ctx);
   await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "real request" }, s.ctx);
   await s.events.agent_settled({ aborted: false }, s.ctx);
   assert.equal(s.sent.length, 3, "no poke when compaction is disabled");
@@ -572,18 +572,18 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   let tick = null;
   globalThis.setInterval = (fn) => { tick = fn; return 12345; };
   globalThis.clearInterval = () => {};
-  delete globalThis.__pi_self_propagate_timer_v1__;
+  delete globalThis.__pi_waypoint_timer_v1__;
   let now = realNow();
   Date.now = () => now;
   try {
     const compacted = boot("sess-settle-compacted", { tokens: 30000 });
     await compacted.events.session_start({}, compacted.ctx);
-    await compacted.commands["self-propagate"].handler("settle on", compacted.ctx);
-    await compacted.commands["self-propagate"].handler("checkpoint policy always", compacted.ctx);
+    await compacted.commands["waypoint"].handler("settle on", compacted.ctx);
+    await compacted.commands["waypoint"].handler("checkpoint policy always", compacted.ctx);
     await compacted.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "work" }, compacted.ctx);
     await compacted.events.agent_settled({ aborted: false }, compacted.ctx);
     assert.equal(compacted.sent.length, 1, "settle pokes");
-    await compacted.tools.self_compact.execute("c1", { summary: "done and compacted", continueAfter: false }, undefined, undefined, compacted.ctx);
+    await compacted.tools.checkpoint.execute("c1", { summary: "done and compacted", continueAfter: false }, undefined, undefined, compacted.ctx);
     await compacted.events.agent_end({}, compacted.ctx);
     assert.equal(compacted.readMemory().settleCompacted, true, "compaction recorded for this cycle");
     await compacted.events.agent_settled({ aborted: false }, compacted.ctx);
@@ -594,7 +594,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 
     const declined = boot("sess-settle-declined", { tokens: 30000 });
     await declined.events.session_start({}, declined.ctx);
-    await declined.commands["self-propagate"].handler("settle on", declined.ctx);
+    await declined.commands["waypoint"].handler("settle on", declined.ctx);
     await declined.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "work" }, declined.ctx);
     await declined.events.agent_end({}, declined.ctx);
     await declined.events.agent_settled({ aborted: false }, declined.ctx);
@@ -612,8 +612,8 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
     globalThis.setInterval = realSetInterval;
     globalThis.clearInterval = realClearInterval;
     Date.now = realNow;
-    clearInterval(globalThis.__pi_self_propagate_timer_v1__);
-    delete globalThis.__pi_self_propagate_timer_v1__;
+    clearInterval(globalThis.__pi_waypoint_timer_v1__);
+    delete globalThis.__pi_waypoint_timer_v1__;
   }
 }
 
@@ -621,7 +621,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 const leftovers = fs.readdirSync(path.join(dir, ".pi", "memory")).filter((f) => f.includes(".tmp."));
 assert.deepEqual(leftovers, [], "no .tmp files left behind");
 
-clearInterval(globalThis.__pi_self_propagate_timer_v1__);
+clearInterval(globalThis.__pi_waypoint_timer_v1__);
 // ---- Phase 18: proposals — the user decides when a checkpoint applies ------------
 {
   const branch = BRANCH.map((e) => ({ ...e, message: { ...e.message } }));
@@ -631,7 +631,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
 
   // default policy is ask: a proposal is recorded and nothing is cut at turn end
   assert.equal(pr.readMemory().policy, "ask", "policy defaults to ask");
-  await pr.tools.self_compact.execute("p1", { summary: "proposal summary", continueAfter: false }, undefined, undefined, pr.ctx);
+  await pr.tools.checkpoint.execute("p1", { summary: "proposal summary", continueAfter: false }, undefined, undefined, pr.ctx);
   await pr.events.agent_end({}, pr.ctx);
   assert.equal(pr.readMemory().cut, null, "ask: no cut is applied at turn end");
   assert.equal(pr.readMemory().proposal?.summary, "proposal summary", "the proposal waits");
@@ -642,7 +642,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   // the conversation keeps going; the proposal still cuts at the point it was made
   branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "more work after the proposal" } });
   branch.push({ id: "e5", type: "message", message: { role: "user", content: "and one more question" } });
-  await pr.commands["self-propagate"].handler("checkpoint apply", pr.ctx);
+  await pr.commands["waypoint"].handler("checkpoint apply", pr.ctx);
   const applied = pr.readMemory().cut;
   assert.ok(applied, "apply cuts the checkpoint");
   assert.equal(applied.prefixCount, 3, "cut stays at the proposal point, not the live end");
@@ -653,8 +653,8 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   // dismiss drops a proposal without applying it
   const dm = boot("sess-dismiss", { tokens: 40000 });
   await dm.events.session_start({}, dm.ctx);
-  await dm.tools.self_compact.execute("d1", { summary: "dropped", continueAfter: false }, undefined, undefined, dm.ctx);
-  await dm.commands["self-propagate"].handler("checkpoint dismiss", dm.ctx);
+  await dm.tools.checkpoint.execute("d1", { summary: "dropped", continueAfter: false }, undefined, undefined, dm.ctx);
+  await dm.commands["waypoint"].handler("checkpoint dismiss", dm.ctx);
   assert.equal(dm.readMemory().proposal, null, "dismiss clears the proposal");
   await dm.events.agent_end({}, dm.ctx);
   assert.equal(dm.readMemory().cut, null, "dismissed proposal never applies");
@@ -669,9 +669,9 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   try {
     const warm = boot("sess-cold-warm", { tokens: 40000 });
     await warm.events.session_start({}, warm.ctx);
-    await warm.commands["self-propagate"].handler("checkpoint policy cold", warm.ctx);
+    await warm.commands["waypoint"].handler("checkpoint policy cold", warm.ctx);
     await warm.events.before_agent_start({ systemPrompt: "base" }, warm.ctx);
-    await warm.tools.self_compact.execute("w1", { summary: "warm one", continueAfter: false }, undefined, undefined, warm.ctx);
+    await warm.tools.checkpoint.execute("w1", { summary: "warm one", continueAfter: false }, undefined, undefined, warm.ctx);
     await warm.events.agent_end({}, warm.ctx);
     assert.equal(warm.readMemory().cut, null, "cold policy keeps a proposal while the cache is warm");
     assert.match(notified(warm), /WARM/, "decision says the cache is warm");
@@ -682,10 +682,10 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
 
     const forced = boot("sess-manual", { tokens: 40000 });
     await forced.events.session_start({}, forced.ctx);
-    await forced.commands["self-propagate"].handler("checkpoint now", forced.ctx);
-    await forced.tools.self_compact.execute("m1", { summary: "manual compact", continueAfter: false }, undefined, undefined, forced.ctx);
+    await forced.commands["waypoint"].handler("checkpoint now", forced.ctx);
+    await forced.tools.checkpoint.execute("m1", { summary: "manual compact", continueAfter: false }, undefined, undefined, forced.ctx);
     await forced.events.agent_end({}, forced.ctx);
-    assert.ok(forced.readMemory().cut, "/self-propagate compact applies at turn end, regardless of policy");
+    assert.ok(forced.readMemory().cut, "/waypoint compact applies at turn end, regardless of policy");
   } finally {
     Date.now = realNow;
   }
@@ -696,14 +696,14 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   // auto router: the selected model is a 16k placeholder; pi's usage window is the routed model's
   const auto = boot("sess-auto", { model: { contextWindow: 16000, api: "pi-virtual" }, window: 100000, tokens: 5000 });
   await auto.events.session_start({}, auto.ctx);
-  await auto.commands["self-propagate"].handler("on", auto.ctx);
+  await auto.commands["waypoint"].handler("on", auto.ctx);
   const head = await auto.events.before_agent_start({ systemPrompt: "base" }, auto.ctx);
   assert.match(head.systemPrompt, /budget: 90k tokens \(of the 100k-token/, "ceiling uses the routed window, not the 16k virtual placeholder");
 
   // after a compaction pi reports tokens: null; the budget reads the floor, not zero
   const nul = boot("sess-null-usage", { tokens: null });
   await nul.events.session_start({}, nul.ctx);
-  await nul.commands["self-propagate"].handler("status", nul.ctx);
+  await nul.commands["waypoint"].handler("status", nul.ctx);
   assert.match(notified(nul), /\(20000\/90000 tokens/, "null usage counts as the post-compact floor (bootstrap 20k), not 0");
 }
 
@@ -716,7 +716,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   assert.equal(mg.readMemory().budgetTokens, 55000, "stored budget carried over");
   assert.equal(mg.readMemory().kv.k1.title, "t", "legacy KV migrated");
   assert.ok(fs.existsSync(path.join(dir, ".pi", "memory", "sess-migrate.json")), "legacy file is left in place");
-  const entries = () => branches.get("sess-migrate").filter((e) => e.customType === "self_propagate_state").length;
+  const entries = () => branches.get("sess-migrate").filter((e) => e.customType === "waypoint_state").length;
   assert.equal(entries(), 1, "migration writes exactly one state entry");
   await mg.events.session_start({}, mg.ctx); // a restart with the entry present must not read the legacy file again
   assert.equal(entries(), 1, "restart does not migrate twice");
@@ -726,7 +726,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   const before = entries();
   await mg.events.before_agent_start({ systemPrompt: "base" }, mg.ctx);
   assert.equal(entries(), before, "unchanged saves append nothing");
-  await mg.commands["self-propagate"].handler("budget 60k", mg.ctx);
+  await mg.commands["waypoint"].handler("budget 60k", mg.ctx);
   assert.equal(entries(), before + 1, "a real change appends one entry");
 
   // branch-local: a fork restores the state that was current on that path
@@ -741,17 +741,17 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
 {
   const ck = boot("sess-checkpoint", { tokens: 40000 });
   await ck.events.session_start({}, ck.ctx);
-  await ck.tools.self_compact.execute("k1", { summary: "via checkpoint", continueAfter: false }, undefined, undefined, ck.ctx);
-  await ck.commands["self-propagate"].handler("checkpoint show", ck.ctx);
+  await ck.tools.checkpoint.execute("k1", { summary: "via checkpoint", continueAfter: false }, undefined, undefined, ck.ctx);
+  await ck.commands["waypoint"].handler("checkpoint show", ck.ctx);
   assert.match(notified(ck), /Checkpoint proposed at \d{1,2}:\d{2}.* \(just now\)/, "checkpoint show carries the time it was proposed");
-  await ck.commands["self-propagate"].handler("checkpoint policy cold", ck.ctx);
+  await ck.commands["waypoint"].handler("checkpoint policy cold", ck.ctx);
   assert.equal(ck.readMemory().policy, "cold", "checkpoint policy sets the policy");
-  await ck.commands["self-propagate"].handler("checkpoint policy always", ck.ctx);
-  await ck.commands["self-propagate"].handler("checkpoint apply", ck.ctx);
+  await ck.commands["waypoint"].handler("checkpoint policy always", ck.ctx);
+  await ck.commands["waypoint"].handler("checkpoint apply", ck.ctx);
   assert.ok(ck.readMemory().cut, "checkpoint apply cuts");
-  await ck.commands["self-propagate"].handler("checkpoint bogus", ck.ctx);
-  assert.match(notified(ck), /Usage: \/self-propagate checkpoint/, "unknown checkpoint action shows usage");
-  await ck.commands["self-propagate"].handler("checkpoint now", ck.ctx);
+  await ck.commands["waypoint"].handler("checkpoint bogus", ck.ctx);
+  assert.match(notified(ck), /Usage: \/waypoint checkpoint/, "unknown checkpoint action shows usage");
+  await ck.commands["waypoint"].handler("checkpoint now", ck.ctx);
   assert.match(ck.sent.at(-1).msg, /force_compact/, "checkpoint now asks the agent to checkpoint");
 }
 
@@ -773,7 +773,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   assert.equal(project.readMemory().settleCompact, false, "a project agent starts with settle off");
 
   // an explicit choice is stored, and a restart keeps it even inside a bot
-  await project.commands["self-propagate"].handler("settle on", project.ctx);
+  await project.commands["waypoint"].handler("settle on", project.ctx);
   const restarted = boot("sess-project");
   await restarted.events.session_start({}, restarted.ctx);
   assert.equal(restarted.readMemory().settleCompact, true, "a stored settle choice survives a restart");
@@ -807,21 +807,21 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
 
 // ---- Phase 25: the settings file is opt-in and applies across sessions ----------
 {
-  const settingsFile = path.join(dir, ".pi", "self-propagate.json");
+  const settingsFile = path.join(dir, ".pi", "waypoint.json");
   fs.rmSync(settingsFile, { force: true });
 
   const none = boot("sess-no-file");
   await none.events.session_start({}, none.ctx);
-  await none.commands["self-propagate"].handler("settings show", none.ctx);
+  await none.commands["waypoint"].handler("settings show", none.ctx);
   assert.match(notified(none), /No settings file/, "no file: settings are per session");
 
   const author = boot("sess-author");
   await author.events.session_start({}, author.ctx);
   await author.events.before_agent_start({ systemPrompt: "base" }, author.ctx);
-  await author.commands["self-propagate"].handler("settings init", author.ctx);
+  await author.commands["waypoint"].handler("settings init", author.ctx);
   const written = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
   assert.deepEqual(Object.keys(written).sort(), ["budget", "idleMinutes", "policy", "settle"], "init writes the four settings");
-  await author.commands["self-propagate"].handler("settings init", author.ctx);
+  await author.commands["waypoint"].handler("settings init", author.ctx);
   assert.match(notified(author), /already exists/, "init never overwrites an existing file");
 
   // the file is cross-session: a fresh session takes it, whatever it stored before
@@ -843,10 +843,19 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   assert.match(notified(messy), /bad value for "settle"/, "bad value is reported");
   assert.match(notified(messy), /unknown key "bogus"/, "unknown key is reported");
 
-  await messy.commands["self-propagate"].handler("settings show", messy.ctx);
+  await messy.commands["waypoint"].handler("settings show", messy.ctx);
   assert.match(notified(messy), /Settings file in use/, "show reports the file in use");
   fs.rmSync(settingsFile, { force: true });
 }
 
-console.log("self-propagate: all durability asserts pass");
+// ---- Phase 26: state written before the rename is still read ------------------
+{
+  const old = boot("sess-before-rename", { branch: BRANCH.map((e) => ({ ...e })) });
+  branches.get("sess-before-rename").push({ type: "custom", customType: "self_propagate_state", data: { enabled: true, budgetTokens: 77000 }, id: "old1", parentId: null });
+  await old.events.session_start({}, old.ctx);
+  await old.events.before_agent_start({ systemPrompt: "base" }, old.ctx); // the next save writes the new entry type
+  assert.equal(old.readMemory().budgetTokens, 77000, "a session's state under the old entry type is restored");
+}
+
+console.log("waypoint: all durability asserts pass");
 process.exit(0);

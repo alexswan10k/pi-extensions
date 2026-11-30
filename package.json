@@ -1,7 +1,7 @@
 {
   "name": "@lambdasafe/pi-extensions",
   "version": "0.3.0",
-  "description": "Lambdasafe Pi extensions: workspace-swarm (HTTP group chat / agent bus per workspace), ringfence (default-deny guardrail around the workspace, with optional decision-model judging of shell commands), ask-jev (fast predicate/choice/score judgements from a local LM Studio decision model over many files), self-propagate (agent-authored context self-compaction with persistent KV working memory, /self-propagate) and dynamic-model-picker (startup model selection from loaded models on Unsloth, LM Studio and other OpenAI-compatible servers, plus the dynamic/auto virtual router).",
+  "description": "Lambdasafe Pi extensions: workspace-swarm (HTTP group chat / agent bus per workspace), ringfence (default-deny guardrail around the workspace, with optional decision-model judging of shell commands), ask-jev (fast predicate/choice/score judgements from a local LM Studio decision model over many files), waypoint (agent-authored context self-compaction with persistent KV working memory, /waypoint) and dynamic-model-picker (startup model selection from loaded models on Unsloth, LM Studio and other OpenAI-compatible servers, plus the dynamic/auto virtual router).",
   "keywords": [
     "pi-package",
     "pi",
@@ -22,7 +22,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "test": "node extensions/ringfence.test.mjs && node extensions/ringfence.jev.test.mjs && node extensions/ask-jev.test.mjs && node extensions/jev-search.test.mjs && node extensions/jev-cli.test.mjs && node extensions/extension-shape.test.mjs && node lib/orca.test.mjs && node extensions/workspace-swarm.test.mjs && node extensions/workspace-swarm.wake.test.mjs && node extensions/workspace-swarm.failover.test.mjs && node extensions/self-propagate.test.mjs && node extensions/dynamic-model-picker.test.mjs",
+    "test": "node extensions/ringfence.test.mjs && node extensions/ringfence.jev.test.mjs && node extensions/ask-jev.test.mjs && node extensions/jev-search.test.mjs && node extensions/jev-cli.test.mjs && node extensions/extension-shape.test.mjs && node lib/orca.test.mjs && node extensions/workspace-swarm.test.mjs && node extensions/workspace-swarm.wake.test.mjs && node extensions/workspace-swarm.failover.test.mjs && node extensions/waypoint.test.mjs && node extensions/dynamic-model-picker.test.mjs",
     "tune": "node extensions/ringfence.jev.tune.mjs"
   }
 }

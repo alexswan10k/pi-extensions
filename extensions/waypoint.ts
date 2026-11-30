@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { isOrcaBot } from "../lib/orca.ts";
 
 // --- Constants & Guardrails ---
-const EXTENSION_TOOLS = ["self_compact", "memory_store", "goal_set", "wake_defer"] as const;
+const EXTENSION_TOOLS = ["checkpoint", "memory_store", "goal_set", "wake_defer"] as const;
 const MAX_KV_ENTRIES = 25;
 const MAX_KEY_LEN = 48;
 const MAX_TITLE_LEN = 100;
@@ -24,9 +24,11 @@ const MIN_BUDGET_TOKENS = 4_000;
 const DEFAULT_IDLE_COMPACT_MINUTES = 45;
 // The local KV cache survives roughly 10-15m of silence. Under 10m we call it warm.
 const CACHE_WARM_MS = 10 * 60_000;
-// Session-file entry type that holds the whole self-propagate state. Pi writes these to the
+// Session-file entry type that holds the whole waypoint state. Pi writes these to the
 // session JSONL and keeps them out of the model context (only message-like entries reach it).
-const STATE_ENTRY = "self_propagate_state";
+const STATE_ENTRY = "waypoint_state";
+// Sessions written before the rename hold their state under this type. Read it so no state is lost.
+const LEGACY_STATE_ENTRY = "self_propagate_state";
 const LEGACY_IDLE_COMPACT_MINUTES = 15;
 // Local-model cache reality: there is NO TTL — other local sessions evict this
 // session's KV cache via memory pressure, typically within 10-15m of silence, and
@@ -55,9 +57,9 @@ const PRESSURE_ABS_TOKENS = 25_000;
 // across turns and compactions: pi sends a forced prompt as the leading system
 // message on every request (a cache miss whenever it changes), so anything
 // volatile here re-reads the whole prompt every turn. Volatile budget alerts
-// are delivered as a `<self_propagate_budget>` custom message instead. The one
+// are delivered as a `<waypoint_budget>` custom message instead. The one
 // model-dependent byte is the numeric ceiling line, which changes solely on a
-// model switch or `/self-propagate budget` — both already cost a full prompt
+// model switch or `/waypoint budget` — both already cost a full prompt
 // rebuild, so the head stays cache-stable.
 // The window the session is running on now. Pi's usage window follows the model that
 // actually answers (under the auto router, the routed physical model). The selected model
@@ -80,13 +82,13 @@ function renderProtocolBlock(ctx: ExtensionContext, persisted: PersistedSessionS
   const window = windowOf(ctx);
   const ceiling = ceilingOf(window, persisted);
   return (
-    `\n\n## Self-Propagation & Context Protocol\n` +
-    `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (of the ${Math.round(window / 1000)}k-token model window). [Context: ...] tool tags, the footer and <self_propagate_budget> alerts are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
-    `- Persistent Working Memory: use \`memory_store\` or \`self_compact.memoryUpserts\` for durable facts that survive compaction (current count: see /self-propagate status).\n` +
-    `- Session goal: if one is set, it is re-baked into every self-propagate checkpoint. Manage it with \`/self-propagate goal\` (opt-in; off by default).\n` +
-    `- When calling \`self_compact\`, the user decides when your checkpoint applies, and until then your full window stays. Once applied, your \`summary\` plus the session goal and working memory ride the head of future requests. Your \`summary\` must contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
+    `\n\n## Waypoint & Context Protocol\n` +
+    `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (of the ${Math.round(window / 1000)}k-token model window). [Context: ...] tool tags, the footer and <waypoint_budget> alerts are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
+    `- Persistent Working Memory: use \`memory_store\` or \`checkpoint.memoryUpserts\` for durable facts that survive compaction (current count: see /waypoint status).\n` +
+    `- Session goal: if one is set, it is re-baked into every waypoint checkpoint. Manage it with \`/waypoint goal\` (opt-in; off by default).\n` +
+    `- When calling \`checkpoint\`, the user decides when your checkpoint applies, and until then your full window stays. Once applied, your \`summary\` plus the session goal and working memory ride the head of future requests. Your \`summary\` must contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
     (persisted.keepAwakeMinutes > 0 || persisted.idleCompactMinutes > 0
-      ? `- Local cache has no TTL — other local sessions evict it within ~10-15m of silence and a bust re-reads the whole prefix. So never sleep on a fat prefix: \`wake_defer\` auto-compacts first when the prefix is 25k+ (or 5k+ above the post-compact floor, if larger) — one planned bust, then it holds the full deferral (any duration; 0 clears); below that, deferral is cheap. If you want to CONTINUE after shrinking, call \`self_compact\` (continueAfter: true) before \`wake_defer\`.\n`
+      ? `- Local cache has no TTL — other local sessions evict it within ~10-15m of silence and a bust re-reads the whole prefix. So never sleep on a fat prefix: \`wake_defer\` auto-compacts first when the prefix is 25k+ (or 5k+ above the post-compact floor, if larger) — one planned bust, then it holds the full deferral (any duration; 0 clears); below that, deferral is cheap. If you want to CONTINUE after shrinking, call \`checkpoint\` (continueAfter: true) before \`wake_defer\`.\n`
       : "")
   );
 }
@@ -113,7 +115,7 @@ interface PersistedSessionState {
   settleNudgePending: boolean;
   settleCompacted: boolean;
   minPinnedTurns: number; // Seed floor for the initial goal (default 1) — applies until pinnedContext is set
-  anchorEntryId: string | null; // null = session root; set via `/self-propagate on here`
+  anchorEntryId: string | null; // null = session root; set via `/waypoint on here`
   goalSeedRequested: boolean; // true only after an explicit goal opt-in; gates lazy seeding
   pinnedContext: PinnedContext | null; // null = no goal; seeded only when goalSeedRequested
   kv: Record<string, MemoryEntry>;
@@ -152,7 +154,7 @@ interface Proposal extends PendingCompaction {
   announced: boolean;
 }
 
-// An applied self-propagate checkpoint. The elision runs in the `context`
+// An applied waypoint checkpoint. The elision runs in the `context`
 // hook: every provider request carries [checkpoint] + messages since the cut,
 // so nothing pi-side is involved. The raw transcript is untouched — history
 // stays in the file and in the TUI; only the model's window is cut down.
@@ -169,17 +171,17 @@ interface RuntimeState {
   persisted: PersistedSessionState;
   isBusy: boolean;
   isCompacting: boolean;
-  forceApplyNext: boolean; // set by /self-propagate checkpoint now: the next proposal applies at turn end
+  forceApplyNext: boolean; // set by /waypoint checkpoint now: the next proposal applies at turn end
   awaitingFloorMeasurement: boolean; // measure the floor on the next request after a compaction
   lastActiveAt: number; // idle clock: reset at every session start, never persisted
   latestCtx: ExtensionContext | null;
 }
 
-const GLOBAL_TIMER_KEY = "__pi_self_propagate_timer_v1__";
+const GLOBAL_TIMER_KEY = "__pi_waypoint_timer_v1__";
 const SETTLE_COMPACT_POKE =
-  `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents), call \`self_compact\` with continueAfter: false now so the session can be torn down safely; otherwise do nothing.</settle_compact_poke>`;
+  `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents), call \`checkpoint\` with continueAfter: false now so the session can be torn down safely; otherwise do nothing.</settle_compact_poke>`;
 
-// `/self-propagate checkpoint <show|apply|dismiss|policy|now>` is the only route to checkpoint
+// `/waypoint checkpoint <show|apply|dismiss|policy|now>` is the only route to checkpoint
 // controls. Each action dispatches to a `checkpoint:<action>` handler below.
 const CHECKPOINT_ACTIONS = new Set(["show", "apply", "dismiss", "policy", "now"]);
 function normalizeSubcommandArgs(parts: string[]): string[] {
@@ -262,8 +264,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     for (let i = branch.length - 1; i >= 0; i--) {
       const e = branch[i];
       // The newest entry is authoritative even if unusable: an unusable one restores defaults.
-      if (e?.type === "custom" && e.customType === STATE_ENTRY) {
-        return { raw: e.data ?? {}, legacy: false };
+      if (e?.type === "custom" && (e.customType === STATE_ENTRY || e.customType === LEGACY_STATE_ENTRY)) {
+        // A legacy-typed entry is migrated on read: the next save writes the current type.
+        return { raw: e.data ?? {}, legacy: e.customType === LEGACY_STATE_ENTRY };
       }
     }
     const file = legacyMemoryPath(ctx);
@@ -430,13 +433,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   }
 
   // --- Settings file (opt-in, cross-session) ---
-  // <cwd>/.pi/self-propagate.json holds human-chosen settings. When it exists, its keys apply
+  // <cwd>/.pi/waypoint.json holds human-chosen settings. When it exists, its keys apply
   // at every session start and override the stored per-session values for those keys. Without
   // it, nothing changes: settings are the per-session implicit configuration.
   const SETTINGS_KEYS = ["settle", "budget", "policy", "idleMinutes"] as const;
 
   function settingsPath(ctx: ExtensionContext): string {
-    return path.join(ctx.cwd || process.cwd(), ".pi", "self-propagate.json");
+    return path.join(ctx.cwd || process.cwd(), ".pi", "waypoint.json");
   }
 
   function currentSettings(): Record<string, unknown> {
@@ -505,7 +508,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const currentActive = new Set(pi.getActiveTools());
     const wanted = new Set<string>();
     if (state.persisted.enabled) {
-      wanted.add("self_compact");
+      wanted.add("checkpoint");
       wanted.add("memory_store");
       if (goalActive()) wanted.add("goal_set");
       if (wakeActive()) wanted.add("wake_defer");
@@ -681,7 +684,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   function updateFooterStatus(ctx: ExtensionContext): void {
     if (!state.persisted.enabled) {
-      ctx.ui?.setStatus?.("self-propagate", undefined);
+      ctx.ui?.setStatus?.("waypoint", undefined);
       return;
     }
     const { tokens, budgetCeiling, budgetPercent, floorTokens, historyTokens } = getBudgetMetrics(ctx);
@@ -698,13 +701,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         ? ` [GRACE ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}]`
         : "";
     ctx.ui?.setStatus?.(
-      "self-propagate",
+      "waypoint",
       `CTX: ${budgetPercent}% (${Math.round(tokens / 1000)}k/${Math.round(budgetCeiling / 1000)}k, ~${Math.round(historyTokens / 1000)}k history + ${Math.round(floorTokens / 1000)}k floor)${graceTag} | KV: ${kvCount}/${MAX_KV_ENTRIES}${wakeTag}`
     );
   }
 
   // --- Goal Setup (explicit opt-in only) ---
-  // `/self-propagate on here` seeds the goal from the branch and, interactively,
+  // `/waypoint on here` seeds the goal from the branch and, interactively,
   // lets the user keep / edit / skip it. In headless mode the seed is kept
   // silently. "skip" leaves no goal at all; nothing re-seeds it later.
   const truncateMid = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -760,13 +763,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         state.persisted.goalSeedRequested = false;
         return {
           pin: null,
-          note: "No goal pinned — checkpoints will omit it. Set one any time with /self-propagate goal set.",
+          note: "No goal pinned — checkpoints will omit it. Set one any time with /waypoint goal set.",
         };
       }
       // "keep", or no UI / headless → keep the seed
-      return { pin: state.persisted.pinnedContext, note: `Goal seeded from ${seedLabel}. /self-propagate goal show to view, goal set to change.` };
+      return { pin: state.persisted.pinnedContext, note: `Goal seeded from ${seedLabel}. /waypoint goal show to view, goal set to change.` };
     } catch {
-      return { pin: state.persisted.pinnedContext, note: `Goal seeded from ${seedLabel}. /self-propagate goal show to view, goal set to change.` };
+      return { pin: state.persisted.pinnedContext, note: `Goal seeded from ${seedLabel}. /waypoint goal show to view, goal set to change.` };
     }
   }
 
@@ -775,8 +778,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // from the branch. It is set explicitly at enable time (or seeded lazily at the
   // first checkpoint — from the session root by default, from the `on here` anchor,
   // falling back to the root when the anchor no longer lies on the branch). It is
-  // re-injected verbatim into every self-propagate checkpoint. Rewriting it requires
-  // an explicit user action (`/self-propagate goal set|clear|reset|here`) or a
+  // re-injected verbatim into every waypoint checkpoint. Rewriting it requires
+  // an explicit user action (`/waypoint goal set|clear|reset|here`) or a
   // `goal_set` tool call approved by the user — the floor cannot be edited away
   // silently. `minPinnedTurns` is the seed floor only; it does not override a
   // deliberately cleared or rewritten goal.
@@ -786,7 +789,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // leading angle bracket from any closing/opening tag the checkpoint uses.
   function scrubContextTags(text: string): string {
     return text.replace(
-      /<(\/?)(pinned_context|working_memory|compaction_summary|note|idle_compaction_notice|keep_awake_tick|force_compact|goal_set_request|self_propagation_resume|self_propagation_compaction_failed|settle_compact_poke)\b/gi,
+      /<(\/?)(pinned_context|working_memory|compaction_summary|note|idle_compaction_notice|keep_awake_tick|force_compact|goal_set_request|waypoint_resume|waypoint_compaction_failed|settle_compact_poke)\b/gi,
       "[$1$2"
     );
   }
@@ -949,11 +952,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
 
     const problemNote = problems.length
-      ? `\n[self-propagate: checkpoint DEGRADED — ${problems.join("; ")}]\n`
+      ? `\n[waypoint: checkpoint DEGRADED — ${problems.join("; ")}]\n`
       : "";
     if (problems.length > 0) {
       ctx.ui?.notify?.(
-        `Self-propagate checkpoint rendered in degraded mode: ${problems.join("; ")}`,
+        `Waypoint checkpoint rendered in degraded mode: ${problems.join("; ")}`,
         "warning"
       );
     }
@@ -987,7 +990,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const cache = warm
       ? `Cache is WARM (last active ${idleMin}m ago): keeping costs nothing now; applying re-reads ~${k(floorTokens)} on the next request instead of hitting cache.`
       : `Cache is COLD (idle ${idleMin}m): the next request re-reads ~${k(tokens)} either way; applying cuts that to ~${k(floorTokens)}, so applying is the cheap choice.`;
-    return `Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${cache} /self-propagate checkpoint apply to compact now, checkpoint dismiss to drop it, or keep working uncompacted.`;
+    return `Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${cache} /waypoint checkpoint apply to compact now, checkpoint dismiss to drop it, or keep working uncompacted.`;
   }
 
   function propose(ctx: ExtensionContext, job: PendingCompaction, applyOnProposal: boolean): void {
@@ -1053,7 +1056,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.lastActiveAt = Date.now();
 
     try {
-      (pi as any).appendEntry?.("self_propagate_checkpoint", {
+      (pi as any).appendEntry?.("waypoint_checkpoint", {
         createdAt,
         continueAfter: job.continueAfter,
         keepFirstTurns: job.keepFirstTurns,
@@ -1071,17 +1074,17 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
     if (job.continueAfter) {
       const resumeText =
-        `<self_propagation_resume>\n` +
+        `<waypoint_resume>\n` +
         `Context checkpoint complete. Working memory and summary are loaded in your checkpoint.\n` +
         `Next objective: ${job.nextObjective || "Continue executing your plan from the checkpoint summary."}\n` +
-        `</self_propagation_resume>`;
+        `</waypoint_resume>`;
       pi.sendUserMessage(resumeText, { deliverAs: "steer" });
     } else {
       ctx.ui?.notify?.("Self-compaction complete (agent paused).", "info");
     }
   }
 
-  // Execute queued self_compact as soon as the agent turn settles
+  // Execute queued checkpoint as soon as the agent turn settles
   function executeScheduledCompaction(ctx: ExtensionContext): void {
     const job = state.persisted.pendingCompaction;
     if (!job || state.isCompacting) return;
@@ -1135,7 +1138,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         // happened) eviction into a planned shrink: compact, then rest.
         const pressureMsg =
           `<keep_awake_tick pressure="1" tokens_k="${Math.round(tokens / 1000)}" floor_k="${Math.round(floorTokens / 1000)}" history_k="${Math.round(historyTokens / 1000)}">\n` +
-          `Prefix is above the post-compact floor — assume your KV cache is evicted. self_compact(continueAfter: false) now, then wake_defer if still waiting: sleeping on a small prefix is cheap.\n` +
+          `Prefix is above the post-compact floor — assume your KV cache is evicted. checkpoint(continueAfter: false) now, then wake_defer if still waiting: sleeping on a small prefix is cheap.\n` +
           `</keep_awake_tick>`;
         const warmMsg =
           `<keep_awake_tick budget="${budgetPercent}%">\n` +
@@ -1175,7 +1178,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   // --- Register Tools ---
   // Tool parameters are plain JSON Schema (what TypeBox emits) so this file also
-  // loads under bare node — see extensions/self-propagate.test.mjs.
+  // loads under bare node — see extensions/waypoint.test.mjs.
   pi.registerTool({
     name: "memory_store",
     label: "Working Memory Store",
@@ -1198,7 +1201,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     async execute(_id, params, _signal, _onUpdate, ctx) {
       if (!state.persisted.enabled) {
         return {
-          content: [{ type: "text", text: "Self-propagation is disabled for this session." }],
+          content: [{ type: "text", text: "Waypoint is disabled for this session." }],
           details: {},
         };
       }
@@ -1289,7 +1292,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "self_compact",
+    name: "checkpoint",
     label: "Self Compact Context",
     description:
       "Cut your window down to your own structured summary, the session goal (the standing mandate, re-baked verbatim), and persistent KV working memory. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.",
@@ -1303,7 +1306,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         },
         keepFirstTurns: {
           type: "number",
-          description: `Number of turns to seed the goal from when none exists yet (1-${MAX_PINNED_TURNS}, default 1). Only used at seed time; once a goal exists it is re-used verbatim. Changing the goal itself requires the user (\`/self-propagate goal\`) or a user-approved \`goal_set\`.`,
+          description: `Number of turns to seed the goal from when none exists yet (1-${MAX_PINNED_TURNS}, default 1). Only used at seed time; once a goal exists it is re-used verbatim. Changing the goal itself requires the user (\`/waypoint goal\`) or a user-approved \`goal_set\`.`,
         },
         continueAfter: {
           type: "boolean",
@@ -1339,7 +1342,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     async execute(_id, params, _signal, _onUpdate, ctx) {
       if (!state.persisted.enabled) {
         return {
-          content: [{ type: "text", text: "Self-propagation is disabled." }],
+          content: [{ type: "text", text: "Waypoint is disabled." }],
           details: {},
         };
       }
@@ -1398,7 +1401,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     name: "goal_set",
     label: "Set Session Goal",
     description:
-      "Request to change (or set) the session goal — the standing mandate re-injected verbatim into every self-propagate checkpoint. The user is asked to approve the new text; if they reject it, nothing changes. Use this only when the session's goal has genuinely changed or no goal exists yet — not to shed inconvenient constraints. Takes effect at the next compaction (call self_compact to apply it now).",
+      "Request to change (or set) the session goal — the standing mandate re-injected verbatim into every waypoint checkpoint. The user is asked to approve the new text; if they reject it, nothing changes. Use this only when the session's goal has genuinely changed or no goal exists yet — not to shed inconvenient constraints. Takes effect at the next compaction (call checkpoint to apply it now).",
     parameters: {
       type: "object",
       properties: {
@@ -1416,7 +1419,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     async execute(_id, params, _signal, _onUpdate, ctx) {
       if (!state.persisted.enabled) {
         return {
-          content: [{ type: "text", text: "Self-propagation is disabled." }],
+          content: [{ type: "text", text: "Waypoint is disabled." }],
           details: {},
         };
       }
@@ -1474,7 +1477,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           {
             type: "text",
             text: text
-              ? "Pinned context rewritten (user-approved). It takes effect at the next compaction — call self_compact, or the user can run /self-propagate checkpoint now, to apply it now."
+              ? "Pinned context rewritten (user-approved). It takes effect at the next compaction — call checkpoint, or the user can run /waypoint checkpoint now, to apply it now."
               : "Goal cleared (user-approved). No mandate will be re-injected after compaction.",
           },
         ],
@@ -1487,7 +1490,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     name: "wake_defer",
     label: "Defer Wake Ticks",
     description:
-      `Silence self-propagate wake ticks for N minutes; 0 clears. Any duration is allowed — a long deferral is safe: when the prefix is 25k+ (or 5k+ above the post-compact floor, if larger), a shrink compaction is auto-queued FIRST (one planned cache bust at a known moment, then the session sleeps on a minimal prefix); if it is already at the floor, no compaction. If you want to CONTINUE after shrinking, call self_compact (continueAfter: true) yourself before this tool. Persists across restarts; shown in footer/status.`,
+      `Silence waypoint wake ticks for N minutes; 0 clears. Any duration is allowed — a long deferral is safe: when the prefix is 25k+ (or 5k+ above the post-compact floor, if larger), a shrink compaction is auto-queued FIRST (one planned cache bust at a known moment, then the session sleeps on a minimal prefix); if it is already at the floor, no compaction. If you want to CONTINUE after shrinking, call checkpoint (continueAfter: true) yourself before this tool. Persists across restarts; shown in footer/status.`,
     parameters: {
       type: "object",
       properties: {
@@ -1506,7 +1509,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     async execute(_id, params, _signal, _onUpdate, ctx) {
       if (!state.persisted.enabled) {
         return {
-          content: [{ type: "text", text: "Self-propagation is disabled for this session." }],
+          content: [{ type: "text", text: "Waypoint is disabled for this session." }],
           details: {},
         };
       }
@@ -1521,7 +1524,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
       // The pressure gate is enforced AT DEFERRAL TIME, never mid-sleep: a large
       // prefix cannot enter a long sleep unshrunk. If the agent already queued its
-      // own self_compact this turn (continueAfter: true path), its summary wins.
+      // own checkpoint this turn (continueAfter: true path), its summary wins.
       const tokens = getBudgetMetrics(ctx).tokens;
       const gateOver = overReclaimGate(ctx);
       let autoQueued = false;
@@ -1564,7 +1567,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     },
   });
 
-  // --- Commands: /self-propagate ---
+  // --- Commands: /waypoint ---
   const PROPAGATE_SUBS = [
     { value: "on", description: "Re-enable compaction after /off (goal and wake stay off)" },
     { value: "on here", description: "Re-enable and opt into a goal seeded from your latest user message" },
@@ -1574,7 +1577,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     { value: "budget", description: "Set/show the context ceiling: `budget 64k` | `budget <tokens>` | `budget off` (default: window minus 10k; Orca bots 64k)" },
     { value: "wake", description: "Idle nudge: `once <minutes>` (default 45m: self-compact once per idle streak) or `every <minutes>` (opt-in repeating cron) | `off` (clears deferral)" },
     { value: "settle", description: "Settle-time checkpoint proposal: `on|off|show` (off by default)" },
-    { value: "settings", description: "Settings file (cross-session, opt-in): `init` writes .pi/self-propagate.json from this session | `show`" },
+    { value: "settings", description: "Settings file (cross-session, opt-in): `init` writes .pi/waypoint.json from this session | `show`" },
     { value: "checkpoint", description: "Checkpoints: `show` | `apply` | `dismiss` | `policy ask|cold|always|show` | `now`" },
     { value: "goal", description: "Manage the session goal: show | set <text> | clear | reset | here | draft" },
     { value: "help", description: "Show this help" },
@@ -1612,9 +1615,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         : `CLEARED (${pin.source}, ${pin.updatedAt.slice(0, 10)})`
       : state.persisted.goalSeedRequested
         ? `seed pending (floor ${state.persisted.minPinnedTurns} turn(s))`
-        : "none — opt in with /self-propagate goal set|here|reset";
+        : "none — opt in with /waypoint goal set|here|reset";
     const anchor = state.persisted.anchorEntryId
-      ? `${state.persisted.anchorEntryId.slice(0, 12)}… (set via /self-propagate on here)`
+      ? `${state.persisted.anchorEntryId.slice(0, 12)}… (set via /waypoint on here)`
       : "session start (default)";
     const deferredMs = state.persisted.wakeDeferredUntil - Date.now();
     const deferDesc = deferredMs > 0 ? ` | deferred ${Math.ceil(deferredMs / 60_000)}m` : "";
@@ -1627,7 +1630,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             ? "notice ≥50%"
             : "healthy";
     return [
-      "Self-Propagate",
+      "Waypoint",
       `  State    ${state.persisted.enabled ? "ENABLED" : "DISABLED"}`,
       `  Budget   ${renderBudgetBar(budgetPercent)} ${budgetPercent}%  (${tokens}/${Math.round(budgetCeiling)} tokens; window ${physicalWindow}, ceiling ${state.persisted.budgetTokens ? "override" : "window minus headroom"}) — ${tier}`,
       `  Goal     ${pinDesc} | anchor: ${anchor}`,
@@ -1638,13 +1641,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   function propagateHelp(): string {
     return [
-      "Self-Propagate — contextual self-compaction for long sessions",
+      "Waypoint — contextual self-compaction for long sessions",
       "",
       "Compaction is ON by default: at the budget tiers the agent writes its own",
       "checkpoint (summary + KV working memory, plus a goal if you set one), wipes",
       "raw history, and resumes. Goal and wake are opt-in. /off disables everything.",
       "",
-      "Usage: /self-propagate [subcommand]",
+      "Usage: /waypoint [subcommand]",
       "",
       "  on                 Re-enable compaction after /off. No goal is created.",
       "  on here            Also opt into a goal seeded from your latest user message",
@@ -1658,7 +1661,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  wake once <minutes>",
       "                     DEFAULT 45m. Once per idle streak, after N minutes idle",
       "                     (and only when the prefix is over the reclaim gate), the",
-      "                     agent persists notes and self_compact(continueAfter: false).",
+      "                     agent persists notes and checkpoint(continueAfter: false).",
       "                     0 disables the nudge.",
       "  wake every <minutes>",
       "                     OPT-IN repeating cron: every N minutes idle the agent",
@@ -1681,9 +1684,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "                     (a cold cache re-reads the prefix anyway, so compacting then is cheap).",
       "                     always: apply at turn end.",
       "  checkpoint now     Ask the agent to checkpoint now and apply it at turn end.",
-      "  settings init      Write .pi/self-propagate.json from this session. It then applies at every session start.",
+      "  settings init      Write .pi/waypoint.json from this session. It then applies at every session start.",
       "  settings show      Whether that file is in use, and the current values.",
-      "  help               This help (also the default for bare /self-propagate).",
+      "  help               This help (also the default for bare /waypoint).",
       "",
       "Notes",
       "  Default wake: one self-compact nudge after 45m idle (once per idle streak,",
@@ -1698,15 +1701,15 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  but they apply only with your approval.",
       "",
       "Related tooling",
-      "  self_compact, memory_store   Declared by default with compaction.",
+      "  checkpoint, memory_store   Declared by default with compaction.",
       "  goal_set, wake_defer         Declared only after goal/wake opt-in.",
       "  .pi/memory/<session>.json                 KV notes + goal + flags; survives /reload and resume.",
     ].join("\n");
   }
 
-  pi.registerCommand("self-propagate", {
+  pi.registerCommand("waypoint", {
     description:
-      "Self-propagation (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /self-propagate help | on [here] | off | reset | status | budget <64k|tokens|off> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | checkpoint <show|apply|dismiss|policy|now>",
+      "Waypoint (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /waypoint help | on [here] | off | reset | status | budget <64k|tokens|off> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | checkpoint <show|apply|dismiss|policy|now>",
     getArgumentCompletions: (prefix: string) => {
       const lower = prefix.toLowerCase();
       const firstSpace = lower.indexOf(" ");
@@ -1781,7 +1784,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         const option = parts[1]?.toLowerCase();
         if (option && option !== "here") {
           ctx.ui.notify(
-            `Unknown option '${parts[1]}'. Did you mean \`/self-propagate on here\`?`,
+            `Unknown option '${parts[1]}'. Did you mean \`/waypoint on here\`?`,
             "warning"
           );
           return;
@@ -1789,7 +1792,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         state.persisted.enabled = true;
         state.persisted.minPinnedTurns = Math.max(1, state.persisted.minPinnedTurns ?? 1);
 
-        // `/self-propagate on here` pins from the latest user message in the branch
+        // `/waypoint on here` pins from the latest user message in the branch
         let seedNote = "";
         if (option === "here") {
           const branch = ctx.sessionManager?.getBranch?.() ?? [];
@@ -1810,7 +1813,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             state.persisted.goalSeedRequested = true;
             seedNote = " The existing seed pin will be re-created from this turn at the next compaction.";
           } else {
-            seedNote = " Existing custom pin kept — run /self-propagate goal reset to re-seed from this turn instead.";
+            seedNote = " Existing custom pin kept — run /waypoint goal reset to re-seed from this turn instead.";
           }
         }
 
@@ -1827,7 +1830,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         ensureGlobalWatchdog();
         updateFooterStatus(ctx);
         ctx.ui.notify(
-          `Self-propagation ENABLED (ceiling ${Math.round(ceilingOf(windowOf(ctx), state.persisted) / 1000)}k tokens${state.persisted.anchorEntryId ? ", anchor: current turn" : ""}). /self-propagate status for details, /self-propagate help for usage.${seedNote}${goalNote}`,
+          `Waypoint ENABLED (ceiling ${Math.round(ceilingOf(windowOf(ctx), state.persisted) / 1000)}k tokens${state.persisted.anchorEntryId ? ", anchor: current turn" : ""}). /waypoint status for details, /waypoint help for usage.${seedNote}${goalNote}`,
           "info"
         );
         return;
@@ -1846,7 +1849,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         syncToolVisibility();
         ensureGlobalWatchdog();
         updateFooterStatus(ctx);
-        ctx.ui.notify("Self-propagation DISABLED for this session. /self-propagate on to re-enable.", "info");
+        ctx.ui.notify("Waypoint DISABLED for this session. /waypoint on to re-enable.", "info");
         return;
       }
 
@@ -1880,7 +1883,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         if (!arg) {
           const cur = ceilingOf(window, state.persisted);
           ctx.ui.notify(
-            `Budget ceiling is ${Math.round(cur / 1000)}k tokens (${state.persisted.budgetTokens ? "override" : `window ${Math.round(window / 1000)}k minus ${HEADROOM_TOKENS / 1000}k headroom`}). Set with /self-propagate budget <64k|tokens|off>.`,
+            `Budget ceiling is ${Math.round(cur / 1000)}k tokens (${state.persisted.budgetTokens ? "override" : `window ${Math.round(window / 1000)}k minus ${HEADROOM_TOKENS / 1000}k headroom`}). Set with /waypoint budget <64k|tokens|off>.`,
             "info"
           );
           return;
@@ -1911,7 +1914,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         const deferDesc = deferredMs > 0 ? ` | deferred ${Math.ceil(deferredMs / 60_000)}m` : "";
         if (!mode) {
           ctx.ui.notify(
-            `Wake timers: ${everyDesc} | ${onceDesc}${deferDesc} (every takes precedence). Set with /self-propagate wake <once|every> <minutes> | off.`,
+            `Wake timers: ${everyDesc} | ${onceDesc}${deferDesc} (every takes precedence). Set with /waypoint wake <once|every> <minutes> | off.`,
             "info"
           );
           return;
@@ -1931,7 +1934,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         if (mode === "once" || mode === "every") {
           const mins = parseFloat(parts[2] ?? "");
           if (isNaN(mins) || mins < 0) {
-            ctx.ui.notify(`Usage: /self-propagate wake ${mode} <minutes> (0 = off)`, "warning");
+            ctx.ui.notify(`Usage: /waypoint wake ${mode} <minutes> (0 = off)`, "warning");
             return;
           }
           if (mode === "once") {
@@ -1946,7 +1949,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             ctx.ui.notify(
               mins === 0
                 ? "Wake-once disabled."
-                : `Wake-once set to ${mins}m: after ${mins}m idle with a reclaimable prefix, the agent persists notes and self_compact (pause). Once per idle streak.`,
+                : `Wake-once set to ${mins}m: after ${mins}m idle with a reclaimable prefix, the agent persists notes and checkpoint (pause). Once per idle streak.`,
               "info"
             );
           } else {
@@ -1968,13 +1971,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             ensureGlobalWatchdog();
             updateFooterStatus(ctx);
             ctx.ui.notify(
-              `Wake-every enabled: session will wake after ${mins}m of inactivity (Self-propagation enabled).`,
+              `Wake-every enabled: session will wake after ${mins}m of inactivity (Waypoint enabled).`,
               "info"
             );
           }
           return;
         }
-        ctx.ui.notify("Usage: /self-propagate wake <once|every> <minutes> | off", "warning");
+        ctx.ui.notify("Usage: /waypoint wake <once|every> <minutes> | off", "warning");
         return;
       }
 
@@ -1992,13 +1995,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           ctx.ui.notify(`Settle-time compaction poke is ${state.persisted.settleCompact ? "on" : "off"}.`, "info");
           return;
         }
-        ctx.ui.notify("Usage: /self-propagate settle <on|off|show>", "warning");
+        ctx.ui.notify("Usage: /waypoint settle <on|off|show>", "warning");
         return;
       }
 
       if (sub === "goal") {
         if (!state.persisted.enabled) {
-          ctx.ui.notify("Self-propagation is disabled for this session.", "warning");
+          ctx.ui.notify("Waypoint is disabled for this session.", "warning");
           return;
         }
         const action = (parts[1] || "show").toLowerCase();
@@ -2013,14 +2016,14 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         if (action === "show" || action === "s") {
           if (!pin) {
             ctx.ui.notify(
-              `No goal set (none is created by default). Use /self-propagate goal set <text>, goal here, or goal reset to seed from ${seedDesc}.`,
+              `No goal set (none is created by default). Use /waypoint goal set <text>, goal here, or goal reset to seed from ${seedDesc}.`,
               "info"
             );
             return;
           }
           if (!pin.text.trim()) {
             ctx.ui.notify(
-              `Goal is CLEARED (${pin.source}, ${pin.updatedAt}). No mandate will be re-injected after compaction. /self-propagate goal reset to re-seed from ${seedDesc}.`,
+              `Goal is CLEARED (${pin.source}, ${pin.updatedAt}). No mandate will be re-injected after compaction. /waypoint goal reset to re-seed from ${seedDesc}.`,
               "warning"
             );
             return;
@@ -2039,7 +2042,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         if (action === "set") {
           if (!rest) {
             ctx.ui.notify(
-              "Usage: /self-propagate goal set <text>. Applies at the next compaction; run /self-propagate checkpoint now to apply now.",
+              "Usage: /waypoint goal set <text>. Applies at the next compaction; run /waypoint checkpoint now to apply now.",
               "warning"
             );
             return;
@@ -2053,7 +2056,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           saveState(ctx);
           syncToolVisibility();
           ctx.ui.notify(
-            `Goal set (user, ${rest.length} chars). Applies at the next compaction — /self-propagate checkpoint now to apply now.`,
+            `Goal set (user, ${rest.length} chars). Applies at the next compaction — /waypoint checkpoint now to apply now.`,
             "info"
           );
           return;
@@ -2065,7 +2068,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           saveState(ctx);
           syncToolVisibility();
           ctx.ui.notify(
-            "Goal CLEARED — no mandate will be re-injected after compaction. /self-propagate goal reset to re-seed.",
+            "Goal CLEARED — no mandate will be re-injected after compaction. /waypoint goal reset to re-seed.",
             "warning"
           );
           return;
@@ -2095,7 +2098,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           saveState(ctx);
           syncToolVisibility();
           ctx.ui.notify(
-            `Goal set from the latest user message (${text.length} chars). Applies at the next compaction — /self-propagate checkpoint now to apply now.`,
+            `Goal set from the latest user message (${text.length} chars). Applies at the next compaction — /waypoint checkpoint now to apply now.`,
             "info"
           );
           return;
@@ -2156,12 +2159,12 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       if (sub === "settings:usage") {
-        ctx.ui.notify("Usage: /self-propagate settings <init|show>", "warning");
+        ctx.ui.notify("Usage: /waypoint settings <init|show>", "warning");
         return;
       }
 
       if (sub === "checkpoint:usage") {
-        ctx.ui.notify("Usage: /self-propagate checkpoint <show|apply|dismiss|policy <ask|cold|always|show>|now>", "warning");
+        ctx.ui.notify("Usage: /waypoint checkpoint <show|apply|dismiss|policy <ask|cold|always|show>|now>", "warning");
         return;
       }
 
@@ -2217,25 +2220,25 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           ctx.ui.notify(`Checkpoint policy: ${state.persisted.policy}.`, "info");
           return;
         }
-        ctx.ui.notify("Usage: /self-propagate checkpoint policy <ask|cold|always|show>", "warning");
+        ctx.ui.notify("Usage: /waypoint checkpoint policy <ask|cold|always|show>", "warning");
         return;
       }
 
       if (sub === "checkpoint:now") {
         if (!state.persisted.enabled) {
-          ctx.ui.notify("Self-propagation is disabled for this session.", "warning");
+          ctx.ui.notify("Waypoint is disabled for this session.", "warning");
           return;
         }
         if (state.persisted.pendingCompaction || state.persisted.proposal || state.isCompacting) {
           ctx.ui.notify(
-            "A checkpoint is already queued or proposed — /self-propagate checkpoint show to review it.",
+            "A checkpoint is already queued or proposed — /waypoint checkpoint show to review it.",
             "info"
           );
           return;
         }
         state.forceApplyNext = true;
         pi.sendUserMessage(
-          `<force_compact reason="user">The user ran /self-propagate checkpoint now. Persist anything critical via memory_store, then call self_compact now (continueAfter: true unless you are meant to pause) so context is cleanly checkpointed — the current pinned context will be re-baked verbatim.</force_compact>`,
+          `<force_compact reason="user">The user ran /waypoint checkpoint now. Persist anything critical via memory_store, then call checkpoint now (continueAfter: true unless you are meant to pause) so context is cleanly checkpointed — the current pinned context will be re-baked verbatim.</force_compact>`,
           { deliverAs: "steer" }
         );
         ctx.ui.notify(
@@ -2251,7 +2254,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       ctx.ui.notify(
-        `Unknown subcommand '${parts[0]}'. Run /self-propagate help to see usage.`,
+        `Unknown subcommand '${parts[0]}'. Run /waypoint help to see usage.`,
         "warning"
       );
     },
@@ -2277,12 +2280,12 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     updateFooterStatus(ctx);
     if (state.persisted.pendingCompaction) {
       ctx.ui?.notify?.(
-        "Self-propagation: a self_compact checkpoint queued before the restart was restored and will run at the next turn end.",
+        "Waypoint: a checkpoint checkpoint queued before the restart was restored and will run at the next turn end.",
         "info"
       );
     } else if (state.persisted.proposal) {
       ctx.ui?.notify?.(
-        "Self-propagation: a checkpoint proposed before the restart was restored and is waiting for your decision. /self-propagate checkpoint show to review it.",
+        "Waypoint: a checkpoint proposed before the restart was restored and is waiting for your decision. /waypoint checkpoint show to review it.",
         "info"
       );
     }
@@ -2310,7 +2313,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (
       (event as any)?.messageType === "user" &&
       typeof prompt === "string" &&
-      !/(settle_compact_poke|self_propagation_resume|force_compact|keep_awake_tick)/.test(prompt)
+      !/(settle_compact_poke|waypoint_resume|force_compact|keep_awake_tick)/.test(prompt)
     ) {
       state.persisted.settleNudgePending = false;
       state.persisted.settleCompacted = false;
@@ -2341,19 +2344,19 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       if (state.persisted.overBudgetTurns <= state.persisted.graceTurns) {
         budgetAlert =
           `[CRITICAL CONTEXT ALERT — 100% BUDGET REACHED (${tokens}/${budgetCeiling} tokens) — GRACE TURN ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}]\n` +
-          `You MUST wrap up your current thought and call \`self_compact\` within ${remainingGrace} turn(s). ` +
-          `After turn ${state.persisted.graceTurns}, all tools except \`self_compact\` and \`memory_store\` will be HARD-LOCKED.`;
+          `You MUST wrap up your current thought and call \`checkpoint\` within ${remainingGrace} turn(s). ` +
+          `After turn ${state.persisted.graceTurns}, all tools except \`checkpoint\` and \`memory_store\` will be HARD-LOCKED.`;
       } else {
         budgetAlert =
           `[HARD CONTEXT LOCK ENGAGED — GRACE PERIOD EXPIRED (${state.persisted.overBudgetTurns}/${state.persisted.graceTurns} turns over 100%)]\n` +
-          `All standard tools are now blocked. You MUST call \`self_compact\` immediately.`;
+          `All standard tools are now blocked. You MUST call \`checkpoint\` immediately.`;
       }
     } else {
       state.persisted.overBudgetTurns = 0;
       if (budgetPercent >= 75) {
         budgetAlert =
           `[CONTEXT WARNING: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor). ` +
-          `Reach a clean checkpoint soon and call \`self_compact\` to free context.]`;
+          `Reach a clean checkpoint soon and call \`checkpoint\` to free context.]`;
       } else if (budgetPercent >= 50) {
         budgetAlert =
           `[CONTEXT NOTICE: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor) used.]`;
@@ -2370,8 +2373,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       ...(budgetAlert
         ? {
             message: {
-              customType: "self_propagate_budget",
-              content: `<self_propagate_budget level="${budgetPercent >= 100 ? "critical" : budgetPercent >= 75 ? "warning" : "notice"}">\n${budgetAlert}\n</self_propagate_budget>`,
+              customType: "waypoint_budget",
+              content: `<waypoint_budget level="${budgetPercent >= 100 ? "critical" : budgetPercent >= 75 ? "warning" : "notice"}">\n${budgetAlert}\n</waypoint_budget>`,
               display: false,
               details: { tokens, budgetCeiling, budgetPercent },
             },
@@ -2388,7 +2391,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       return {
         block: true,
         reason:
-          "self_compact has already been scheduled for the end of this turn. Finish your response immediately so compaction can run.",
+          "checkpoint has already been scheduled for the end of this turn. Finish your response immediately so compaction can run.",
       };
     }
 
@@ -2396,28 +2399,28 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (
       budgetPercent >= 100 &&
       state.persisted.overBudgetTurns > state.persisted.graceTurns &&
-      event.toolName !== "self_compact" &&
+      event.toolName !== "checkpoint" &&
       event.toolName !== "memory_store"
     ) {
       return {
         block: true,
-        reason: `HARD CONTEXT LOCK: Context is at ${budgetPercent}% of budget and you exceeded the ${state.persisted.graceTurns}-turn grace period. Call self_compact immediately.`,
+        reason: `HARD CONTEXT LOCK: Context is at ${budgetPercent}% of budget and you exceeded the ${state.persisted.graceTurns}-turn grace period. Call checkpoint immediately.`,
       };
     }
   });
 
   // Append lightweight telemetry to tool results when >= 50%
   pi.on("tool_result", async (event, ctx) => {
-    if (!state.persisted.enabled || event.toolName === "self_compact") return;
+    if (!state.persisted.enabled || event.toolName === "checkpoint") return;
 
     const { budgetPercent, tokens, budgetCeiling } = getBudgetMetrics(ctx);
     if (budgetPercent < 50) return;
 
     let tag = `[Context: ${budgetPercent}% (${Math.round(tokens / 1000)}k/${Math.round(budgetCeiling / 1000)}k)]`;
     if (budgetPercent >= 100) {
-      tag = `[CRITICAL 100% CONTEXT (${budgetPercent}%) — Grace Turn ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}: CALL self_compact NOW]`;
+      tag = `[CRITICAL 100% CONTEXT (${budgetPercent}%) — Grace Turn ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}: CALL checkpoint NOW]`;
     } else if (budgetPercent >= 75) {
-      tag = `[WARNING 75%+ CONTEXT (${budgetPercent}%) — Prepare to call self_compact at next checkpoint]`;
+      tag = `[WARNING 75%+ CONTEXT (${budgetPercent}%) — Prepare to call checkpoint at next checkpoint]`;
     }
 
     const existing = Array.isArray(event.content) ? event.content : [];
@@ -2442,7 +2445,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // If the stored boundary no longer matches the transcript (fork, tree
   // navigation, context edits), elide nothing rather than drop live messages:
   // drop the cut (the checkpoint still rides this request's head) and let the
-  // user/agent re-establish it with a fresh self_compact once context grows.
+  // user/agent re-establish it with a fresh checkpoint once context grows.
   pi.on("context", (event: any, ctx: ExtensionContext) => {
     if (!state.persisted.enabled) return;
     const cut = state.persisted.cut;
@@ -2463,13 +2466,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.persisted.cut = null;
     saveState(ctx);
     ctx.ui?.notify?.(
-      "self-propagate: the cut boundary no longer matches the transcript (fork/navigation/context edit?) — the cut was dropped and history is not elided. The checkpoint still rides this request; a fresh self_compact re-establishes elision.",
+      "waypoint: the cut boundary no longer matches the transcript (fork/navigation/context edit?) — the cut was dropped and history is not elided. The checkpoint still rides this request; a fresh checkpoint re-establishes elision.",
       "warning"
     );
     return { messages: [checkpoint, ...msgs] };
   });
 
-  // Execute queued self_compact as soon as the agent turn settles
+  // Execute queued checkpoint as soon as the agent turn settles
   pi.on("agent_end", async (_event, ctx) => {
     state.latestCtx = ctx;
     state.isBusy = false;
