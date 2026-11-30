@@ -22,6 +22,9 @@ const DEFAULT_BUDGET_RATIO = 0.65;
 const DEFAULT_IDLE_COMPACT_MINUTES = 45;
 // The local KV cache survives roughly 10-15m of silence. Under 10m we call it warm.
 const CACHE_WARM_MS = 10 * 60_000;
+// Session-file entry type that holds the whole self-propagate state. Pi writes these to the
+// session JSONL and keeps them out of the model context (only message-like entries reach it).
+const STATE_ENTRY = "self_propagate_state";
 const LEGACY_IDLE_COMPACT_MINUTES = 15;
 // Local-model cache reality: there is NO TTL — other local sessions evict this
 // session's KV cache via memory pressure, typically within 10-15m of silence, and
@@ -212,13 +215,33 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return sid;
   }
 
-  function getMemoryFilePath(ctx: ExtensionContext): string {
+  // Pre-session-file state lived in .pi/memory/<session>.json. It is read once, for migration.
+  function legacyMemoryPath(ctx: ExtensionContext): string {
     const sid = currentSessionId(ctx);
-    const dir = path.join(ctx.cwd || process.cwd(), ".pi", "memory");
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    return path.join(ctx.cwd || process.cwd(), ".pi", "memory", `${sid.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`);
+  }
+
+  // The newest state entry on the current branch wins: a fork or rewind restores the state
+  // that was current on that path, which is what the cut boundary already assumes.
+  let lastSavedJson: string | null = null;
+  function readStateRaw(ctx: ExtensionContext): { raw: any; legacy: boolean } | null {
+    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const e = branch[i];
+      // The newest entry is authoritative even if unusable: an unusable one restores defaults.
+      if (e?.type === "custom" && e.customType === STATE_ENTRY) {
+        return { raw: e.data ?? {}, legacy: false };
+      }
     }
-    return path.join(dir, `${sid.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`);
+    const file = legacyMemoryPath(ctx);
+    if (fs.existsSync(file)) {
+      try {
+        return { raw: JSON.parse(fs.readFileSync(file, "utf8")), legacy: true };
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
   function safeNum(value: unknown, fallback: number, min: number, max: number): number {
@@ -227,10 +250,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   }
 
   function loadState(ctx: ExtensionContext): void {
-    const file = getMemoryFilePath(ctx);
-    if (fs.existsSync(file)) {
+    const found = readStateRaw(ctx);
+    if (found) {
       try {
-        const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+        const raw = found.raw;
         const rawPc = raw.pendingCompaction;
         const pendingCompaction =
           rawPc && typeof rawPc.summary === "string" && rawPc.summary.trim()
@@ -321,9 +344,15 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             ? LEGACY_GRACE_TURNS
             : safeNum(raw.graceTurns, DEFAULT_GRACE_TURNS, 1, 99),
         };
+        lastSavedJson = JSON.stringify(state.persisted);
+        if (found.legacy) {
+          // Migrate once: the session file becomes the store. The old file is left in place.
+          lastSavedJson = null;
+          saveState(ctx);
+        }
         return;
       } catch {
-        // Fallback to default on corrupt file
+        // Fallback to default on corrupt state
       }
     }
     state.persisted = {
@@ -351,11 +380,18 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     };
   }
 
-  function saveState(ctx: ExtensionContext): void {
-    const file = getMemoryFilePath(ctx);
-    const tmp = `${file}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(state.persisted, null, 2), "utf8");
-    fs.renameSync(tmp, file);
+  // Appends a state entry to the session file when the state has changed since the last one.
+  // Unchanged saves write nothing, so the file only grows with real changes.
+  function saveState(_ctx: ExtensionContext): void {
+    const snapshot = JSON.stringify(state.persisted);
+    if (snapshot === lastSavedJson) return;
+    lastSavedJson = snapshot;
+    try {
+      (pi as any).appendEntry?.(STATE_ENTRY, JSON.parse(snapshot));
+    } catch {
+      // The session file is the only store; a failed append is retried at the next change.
+      lastSavedJson = null;
+    }
   }
 
   // --- Tool Activation Gate ---

@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "sp-"));
+fs.mkdirSync(path.join(dir, ".pi", "memory"), { recursive: true }); // legacy-state tests write here
 const mod = await import("./self-propagate.ts");
 
 const BRANCH = [
@@ -18,7 +19,12 @@ const BRANCH = [
 	{ id: "e3", type: "message", message: { role: "user", content: "also add a watchdog" } },
 ];
 
-function boot(sessionId, { tokens = 1000, branch = BRANCH, model, window } = {}) {
+// Sessions persist their branch across boots, as a session file does: a restart is a new
+// extension instance over the same branch, and its state entries are the only store.
+const branches = new Map();
+function boot(sessionId, { tokens = 1000, branch: given, model, window } = {}) {
+	const branch = given ?? branches.get(sessionId) ?? BRANCH.map((e) => ({ ...e }));
+	branches.set(sessionId, branch);
 	const tools = {};
 	const commands = {};
 	const events = {};
@@ -36,6 +42,10 @@ function boot(sessionId, { tokens = 1000, branch = BRANCH, model, window } = {})
 		setActiveTools: (arr) => { activeTools.splice(0, activeTools.length, ...arr); },
 		getActiveTools: () => [...activeTools],
 		sendUserMessage: (msg, opts) => { sent.push({ msg, opts }); },
+		// pi appends extension entries to the session file; they sit on the branch
+		appendEntry: (customType, data) => {
+			branch.push({ type: "custom", customType, data: JSON.parse(JSON.stringify(data)), id: `x${branch.length}`, parentId: null });
+		},
 	};
 	const ctx = {
 		cwd: dir,
@@ -58,8 +68,11 @@ function boot(sessionId, { tokens = 1000, branch = BRANCH, model, window } = {})
 		},
 	};
 	mod.default(pi);
-	const memoryFile = path.join(dir, ".pi", "memory", `${sessionId}.json`);
-	const readMemory = () => JSON.parse(fs.readFileSync(memoryFile, "utf8"));
+	const memoryFile = path.join(dir, ".pi", "memory", `${sessionId}.json`); // legacy location, for migration tests
+	const readMemory = () => {
+		const e = [...branch].reverse().find((x) => x.type === "custom" && x.customType === "self_propagate_state");
+		return e ? JSON.parse(JSON.stringify(e.data)) : {};
+	};
 	return { ctx, tools, commands, events, notifyLog, sent, activeTools, memoryFile, readMemory, confirmQueue, confirmCalls, selectQueue, inputQueue };
 }
 const toolCall = (s, name) => s.events.tool_call({ toolName: name }, s.ctx);
@@ -243,7 +256,8 @@ assert.match(s2.readMemory().pinnedContext?.text ?? "", /watchdog/, "goal here c
 assert.match(s2.readMemory().pinnedContext?.text ?? "", /\[Goal pinned from the current user message\]/, "goal here tags its provenance");
 
 // ---- Phase 3: corrupt memory file degrades to safe defaults --------------------
-fs.writeFileSync(s2.memoryFile, "{ not json");
+// a newest state entry with no usable fields: restores to defaults, as a corrupt file did
+branches.get("sess-a").push({ type: "custom", customType: "self_propagate_state", data: "not state", id: "corrupt", parentId: null });
 const s3 = boot("sess-a");
 await s3.events.session_start({}, s3.ctx);
 const s3out = notified(s3);
@@ -269,7 +283,7 @@ const list4 = await s4.tools.memory_store.execute("l4", { action: "list" }, unde
 assert.match(list4.content[0].text, /empty/i, "fresh session starts with an empty KV store");
 
 // ---- Phase 5: minPinnedTurns below the floor in storage is clamped on load ------
-fs.writeFileSync(s2.memoryFile, JSON.stringify({ enabled: true, minPinnedTurns: 0, budgetRatio: 0.85, goalSeedRequested: true, pinnedContext: { text: 42, source: 9, updatedAt: 5 } }));
+branches.get("sess-a").push({ type: "custom", customType: "self_propagate_state", data: { enabled: true, minPinnedTurns: 0, budgetRatio: 0.85, goalSeedRequested: true, pinnedContext: { text: 42, source: 9, updatedAt: 5 } }, id: "p5", parentId: null });
 const s5 = boot("sess-a");
 await s5.events.session_start({}, s5.ctx); // must not crash; malformed pinnedContext loads as unseeded
 await s5.commands["self-propagate"].handler("status", s5.ctx);
@@ -633,7 +647,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   assert.ok(applied, "apply cuts the checkpoint");
   assert.equal(applied.prefixCount, 3, "cut stays at the proposal point, not the live end");
   assert.equal(pr.readMemory().proposal, null, "applied proposal is cleared");
-  const after = await pr.events.context({ messages: branch.map((e) => e.message) }, pr.ctx);
+  const after = await pr.events.context({ messages: branch.filter((e) => e.type === "message").map((e) => e.message) }, pr.ctx);
   assert.equal(after.messages.length, 1 + 2, "checkpoint then the two turns that came after the proposal");
 
   // dismiss drops a proposal without applying it
@@ -691,6 +705,36 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   await nul.events.session_start({}, nul.ctx);
   await nul.commands["self-propagate"].handler("status", nul.ctx);
   assert.match(notified(nul), /\(20000\/65000 tokens/, "null usage counts as the post-compact floor (bootstrap 20k), not 0");
+}
+
+// ---- Phase 21: state lives in the session file: migration, dedupe, branch-local ----
+{
+  // migration: an old .pi/memory file is read once and written into the session
+  fs.writeFileSync(path.join(dir, ".pi", "memory", "sess-migrate.json"), JSON.stringify({ enabled: true, budgetRatio: 0.55, kv: { k1: { title: "t", body: "b", updatedAt: "x" } } }));
+  const mg = boot("sess-migrate");
+  await mg.events.session_start({}, mg.ctx);
+  assert.equal(mg.readMemory().budgetRatio, 0.55, "legacy budget migrated");
+  assert.equal(mg.readMemory().kv.k1.title, "t", "legacy KV migrated");
+  assert.ok(fs.existsSync(path.join(dir, ".pi", "memory", "sess-migrate.json")), "legacy file is left in place");
+  const entries = () => branches.get("sess-migrate").filter((e) => e.customType === "self_propagate_state").length;
+  assert.equal(entries(), 1, "migration writes exactly one state entry");
+  await mg.events.session_start({}, mg.ctx); // a restart with the entry present must not read the legacy file again
+  assert.equal(entries(), 1, "restart does not migrate twice");
+
+  // dedupe: saves with no change append nothing
+  await mg.events.before_agent_start({ systemPrompt: "base" }, mg.ctx);
+  const before = entries();
+  await mg.events.before_agent_start({ systemPrompt: "base" }, mg.ctx);
+  assert.equal(entries(), before, "unchanged saves append nothing");
+  await mg.commands["self-propagate"].handler("budget 0.6", mg.ctx);
+  assert.equal(entries(), before + 1, "a real change appends one entry");
+
+  // branch-local: a fork restores the state that was current on that path
+  const forkBranch = [...branches.get("sess-migrate")];
+  const beforeChange = forkBranch.slice(0, forkBranch.length - 1);
+  const fk = boot("sess-fork", { branch: beforeChange });
+  await fk.events.session_start({}, fk.ctx);
+  assert.equal(fk.readMemory().budgetRatio, 0.55, "fork before the budget change restores the earlier budget");
 }
 
 console.log("self-propagate: all durability asserts pass");
