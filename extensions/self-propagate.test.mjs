@@ -805,5 +805,48 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   assert.equal(plain.readMemory().budgetTokens ?? null, null, "a project agent defaults to window minus headroom");
 }
 
+// ---- Phase 25: the settings file is opt-in and applies across sessions ----------
+{
+  const settingsFile = path.join(dir, ".pi", "self-propagate.json");
+  fs.rmSync(settingsFile, { force: true });
+
+  const none = boot("sess-no-file");
+  await none.events.session_start({}, none.ctx);
+  await none.commands["self-propagate"].handler("settings show", none.ctx);
+  assert.match(notified(none), /No settings file/, "no file: settings are per session");
+
+  const author = boot("sess-author");
+  await author.events.session_start({}, author.ctx);
+  await author.events.before_agent_start({ systemPrompt: "base" }, author.ctx);
+  await author.commands["self-propagate"].handler("settings init", author.ctx);
+  const written = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+  assert.deepEqual(Object.keys(written).sort(), ["budget", "idleMinutes", "policy", "settle"], "init writes the four settings");
+  await author.commands["self-propagate"].handler("settings init", author.ctx);
+  assert.match(notified(author), /already exists/, "init never overwrites an existing file");
+
+  // the file is cross-session: a fresh session takes it, whatever it stored before
+  fs.writeFileSync(settingsFile, JSON.stringify({ settle: true, policy: "cold", budget: 64000, idleMinutes: 0 }));
+  const later = boot("sess-later");
+  await later.events.session_start({}, later.ctx);
+  await later.events.before_agent_start({ systemPrompt: "base" }, later.ctx);
+  assert.equal(later.readMemory().settleCompact, true, "file applies settle");
+  assert.equal(later.readMemory().policy, "cold", "file applies policy");
+  assert.equal(later.readMemory().budgetTokens, 64000, "file applies budget");
+  assert.equal(later.readMemory().idleCompactMinutes, 0, "file applies idle minutes");
+  assert.match(notified(later), /settings from .* applied/, "the session says the file was applied");
+
+  // bad entries are reported and ignored; the good ones still apply
+  fs.writeFileSync(settingsFile, JSON.stringify({ settle: "yes", policy: "sometimes", budget: 64000, bogus: 1 }));
+  const messy = boot("sess-messy");
+  await messy.events.session_start({}, messy.ctx);
+  assert.equal(messy.readMemory().budgetTokens ?? null, 64000, "valid key applies");
+  assert.match(notified(messy), /bad value for "settle"/, "bad value is reported");
+  assert.match(notified(messy), /unknown key "bogus"/, "unknown key is reported");
+
+  await messy.commands["self-propagate"].handler("settings show", messy.ctx);
+  assert.match(notified(messy), /Settings file in use/, "show reports the file in use");
+  fs.rmSync(settingsFile, { force: true });
+}
+
 console.log("self-propagate: all durability asserts pass");
 process.exit(0);

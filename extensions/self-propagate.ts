@@ -182,7 +182,11 @@ const SETTLE_COMPACT_POKE =
 // `/self-propagate checkpoint <show|apply|dismiss|policy|now>` is the only route to checkpoint
 // controls. Each action dispatches to a `checkpoint:<action>` handler below.
 const CHECKPOINT_ACTIONS = new Set(["show", "apply", "dismiss", "policy", "now"]);
-function normalizeCheckpointArgs(parts: string[]): string[] {
+function normalizeSubcommandArgs(parts: string[]): string[] {
+  if (parts[0]?.toLowerCase() === "settings") {
+    const action = (parts[1] || "show").toLowerCase();
+    return action === "init" ? ["settings:init"] : action === "show" ? ["settings:show"] : ["settings:usage"];
+  }
   if (parts[0]?.toLowerCase() !== "checkpoint") return parts;
   const action = (parts[1] || "show").toLowerCase();
   return CHECKPOINT_ACTIONS.has(action) ? [`checkpoint:${action}`, ...parts.slice(2)] : ["checkpoint:usage"];
@@ -423,6 +427,67 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       // The session file is the only store; a failed append is retried at the next change.
       lastSavedJson = null;
     }
+  }
+
+  // --- Settings file (opt-in, cross-session) ---
+  // <cwd>/.pi/self-propagate.json holds human-chosen settings. When it exists, its keys apply
+  // at every session start and override the stored per-session values for those keys. Without
+  // it, nothing changes: settings are the per-session implicit configuration.
+  const SETTINGS_KEYS = ["settle", "budget", "policy", "idleMinutes"] as const;
+
+  function settingsPath(ctx: ExtensionContext): string {
+    return path.join(ctx.cwd || process.cwd(), ".pi", "self-propagate.json");
+  }
+
+  function currentSettings(): Record<string, unknown> {
+    return {
+      settle: state.persisted.settleCompact,
+      budget: state.persisted.budgetTokens,
+      policy: state.persisted.policy,
+      idleMinutes: state.persisted.idleCompactMinutes,
+    };
+  }
+
+  /** Read and validate the file. Bad keys are reported and ignored; the rest still apply. */
+  function readSettingsFile(ctx: ExtensionContext): { values: Record<string, unknown>; problems: string[] } | null {
+    const file = settingsPath(ctx);
+    if (!fs.existsSync(file)) return null;
+    const problems: string[] = [];
+    let raw: any;
+    try {
+      raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (e) {
+      return { values: {}, problems: [`${file} is not valid JSON (${e instanceof Error ? e.message : String(e)})`] };
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { values: {}, problems: [`${file} must be a JSON object`] };
+    }
+    const values: Record<string, unknown> = {};
+    for (const key of Object.keys(raw)) {
+      const v = raw[key];
+      if (!(SETTINGS_KEYS as readonly string[]).includes(key)) {
+        problems.push(`unknown key "${key}" ignored`);
+      } else if (key === "settle" && typeof v === "boolean") values[key] = v;
+      else if (key === "budget" && (v === null || (typeof v === "number" && v >= MIN_BUDGET_TOKENS))) values[key] = v;
+      else if (key === "policy" && ["ask", "cold", "always"].includes(v)) values[key] = v;
+      else if (key === "idleMinutes" && typeof v === "number" && v >= 0 && v <= 1440) values[key] = v;
+      else problems.push(`bad value for "${key}" ignored`);
+    }
+    return { values, problems };
+  }
+
+  /** Session start: the file, when present, wins for the keys it sets. */
+  function applySettingsFile(ctx: ExtensionContext): void {
+    const found = readSettingsFile(ctx);
+    if (!found) return;
+    const v = found.values;
+    if ("settle" in v) state.persisted.settleCompact = v.settle as boolean;
+    if ("budget" in v) state.persisted.budgetTokens = v.budget as number | null;
+    if ("policy" in v) state.persisted.policy = v.policy as "ask" | "cold" | "always";
+    if ("idleMinutes" in v) state.persisted.idleCompactMinutes = v.idleMinutes as number;
+    saveState(ctx);
+    const notes = [`settings from ${settingsPath(ctx)} applied`, ...found.problems];
+    ctx.ui?.notify?.(notes.join("; "), found.problems.length ? "warning" : "info");
   }
 
   // --- Tool Activation Gate ---
@@ -1509,6 +1574,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     { value: "budget", description: "Set/show the context ceiling: `budget 64k` | `budget <tokens>` | `budget off` (default: window minus 10k; Orca bots 64k)" },
     { value: "wake", description: "Idle nudge: `once <minutes>` (default 45m: self-compact once per idle streak) or `every <minutes>` (opt-in repeating cron) | `off` (clears deferral)" },
     { value: "settle", description: "Settle-time checkpoint proposal: `on|off|show` (off by default)" },
+    { value: "settings", description: "Settings file (cross-session, opt-in): `init` writes .pi/self-propagate.json from this session | `show`" },
     { value: "checkpoint", description: "Checkpoints: `show` | `apply` | `dismiss` | `policy ask|cold|always|show` | `now`" },
     { value: "goal", description: "Manage the session goal: show | set <text> | clear | reset | here | draft" },
     { value: "help", description: "Show this help" },
@@ -1615,6 +1681,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "                     (a cold cache re-reads the prefix anyway, so compacting then is cheap).",
       "                     always: apply at turn end.",
       "  checkpoint now     Ask the agent to checkpoint now and apply it at turn end.",
+      "  settings init      Write .pi/self-propagate.json from this session. It then applies at every session start.",
+      "  settings show      Whether that file is in use, and the current values.",
       "  help               This help (also the default for bare /self-propagate).",
       "",
       "Notes",
@@ -1701,7 +1769,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       state.latestCtx = ctx;
       const rawArgs = args || "";
-      const parts = normalizeCheckpointArgs(rawArgs.trim().split(/\s+/).filter(Boolean));
+      const parts = normalizeSubcommandArgs(rawArgs.trim().split(/\s+/).filter(Boolean));
       const sub = (parts[0] || "help").toLowerCase();
 
       if (sub === "help" || sub === "h" || sub === "?") {
@@ -2062,6 +2130,36 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         return;
       }
 
+      if (sub === "settings:init") {
+        const file = settingsPath(ctx);
+        if (fs.existsSync(file)) {
+          ctx.ui.notify(`${file} already exists. Edit it directly; it applies at the next session start.`, "warning");
+          return;
+        }
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(currentSettings(), null, 2) + "\n", "utf8");
+        ctx.ui.notify(`Wrote ${file} with this session's settings. They apply at every session start from now on.`, "info");
+        return;
+      }
+
+      if (sub === "settings:show") {
+        const file = settingsPath(ctx);
+        const exists = fs.existsSync(file);
+        const found = exists ? readSettingsFile(ctx) : null;
+        const lines = [
+          exists ? `Settings file in use: ${file}` : `No settings file (${file}). Settings are per session.`,
+          `Current: ${JSON.stringify(currentSettings())}`,
+          ...(found?.problems ?? []).map((p) => `Problem: ${p}`),
+        ];
+        ctx.ui.notify(lines.join("\n"), "info");
+        return;
+      }
+
+      if (sub === "settings:usage") {
+        ctx.ui.notify("Usage: /self-propagate settings <init|show>", "warning");
+        return;
+      }
+
       if (sub === "checkpoint:usage") {
         ctx.ui.notify("Usage: /self-propagate checkpoint <show|apply|dismiss|policy <ask|cold|always|show>|now>", "warning");
         return;
@@ -2172,6 +2270,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.isBusy = false;
     state.isCompacting = false; // never persisted — always false on boot
     loadState(ctx); // restores durable state, including any queued checkpoint
+    applySettingsFile(ctx); // a settings file, when present, is the cross-session choice
     state.lastActiveAt = Date.now(); // idle clock restarts with the session
     syncToolVisibility();
     ensureGlobalWatchdog();
