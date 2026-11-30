@@ -755,5 +755,29 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   assert.match(ck.sent.at(-1).msg, /force_compact/, "checkpoint now asks the agent to checkpoint");
 }
 
+// ---- Phase 23: Orca bots default settle on; project agents keep it off ----------
+{
+  const bot = boot("sess-bot");
+  process.env.ORCA_BOT_TOOLS_TOKEN = "test-token";
+  try {
+    await bot.events.session_start({}, bot.ctx);
+  } finally {
+    delete process.env.ORCA_BOT_TOOLS_TOKEN;
+  }
+  await bot.events.before_agent_start({ systemPrompt: "base" }, bot.ctx); // first turn persists the defaults
+  assert.equal(bot.readMemory().settleCompact, true, "an Orca bot starts with settle on");
+
+  const project = boot("sess-project");
+  await project.events.session_start({}, project.ctx);
+  await project.events.before_agent_start({ systemPrompt: "base" }, project.ctx);
+  assert.equal(project.readMemory().settleCompact, false, "a project agent starts with settle off");
+
+  // an explicit choice is stored, and a restart keeps it even inside a bot
+  await project.commands["self-propagate"].handler("settle on", project.ctx);
+  const restarted = boot("sess-project");
+  await restarted.events.session_start({}, restarted.ctx);
+  assert.equal(restarted.readMemory().settleCompact, true, "a stored settle choice survives a restart");
+}
+
 console.log("self-propagate: all durability asserts pass");
 process.exit(0);

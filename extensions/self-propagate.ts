@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isOrcaBot } from "../lib/orca.ts";
 
 // --- Constants & Guardrails ---
 const EXTENSION_TOOLS = ["self_compact", "memory_store", "goal_set", "wake_defer"] as const;
@@ -381,7 +382,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       budgetRatio: DEFAULT_BUDGET_RATIO,
       keepAwakeMinutes: 0,
       idleCompactMinutes: DEFAULT_IDLE_COMPACT_MINUTES,
-      settleCompact: false,
+      settleCompact: isOrcaBot(ctx.cwd),
       settleNudgePending: false,
       settleCompacted: false,
       minPinnedTurns: 1,
@@ -1780,7 +1781,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         state.persisted.graceTurns = DEFAULT_GRACE_TURNS;
         state.persisted.keepAwakeMinutes = 0;
         state.persisted.idleCompactMinutes = DEFAULT_IDLE_COMPACT_MINUTES;
-        state.persisted.settleCompact = false;
+        state.persisted.settleCompact = isOrcaBot(ctx.cwd);
         state.persisted.settleNudgePending = false;
         state.persisted.settleCompacted = false;
         state.persisted.overBudgetTurns = 0;
