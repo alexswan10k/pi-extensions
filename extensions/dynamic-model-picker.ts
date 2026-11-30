@@ -168,7 +168,10 @@ export function parseModels(source: Source, data: any): DiscoveredModel[] {
 			if (!Array.isArray(row.loaded_instances) || !row.loaded_instances.length) continue;
 			id = row.key;
 			loaded = true;
-			contextWindow = row.loaded_instances[0]?.config?.context_length || row.max_context_length;
+			const config = row.loaded_instances[0]?.config;
+			const context = Number(config?.context_length || row.max_context_length);
+			const parallel = Math.max(1, Number(config?.parallel) || 1);
+			contextWindow = context ? Math.floor(context / parallel) : undefined;
 		} else {
 			id = row.id || row.key;
 			loaded =
@@ -219,6 +222,21 @@ export function pickBest(candidates: Candidate[]): Candidate | undefined {
 	if (!candidates.length) return undefined;
 	return [...candidates].sort(
 		(a, b) => paramScore(b.discovered.id) - paramScore(a.discovered.id) || a.order - b.order,
+	)[0];
+}
+
+export function messageTokens(messages: readonly any[]): number {
+	let chars = 0;
+	for (const message of messages || []) chars += JSON.stringify(message).length;
+	return Math.ceil(chars / 4);
+}
+
+export function chooseForContext(candidates: Candidate[], neededTokens: number): Candidate | undefined {
+	if (!candidates.length) return undefined;
+	const fitting = candidates.filter((candidate) => (candidate.discovered.contextWindow || 0) >= neededTokens);
+	if (fitting.length) return pickBest(fitting);
+	return [...candidates].sort(
+		(a, b) => (b.discovered.contextWindow || 0) - (a.discovered.contextWindow || 0),
 	)[0];
 }
 
@@ -280,10 +298,8 @@ function existingModels(registry: any, provider: string): ProviderModelConfig[] 
 }
 
 function ensureRegistered(pi: any, ctx: any, source: Source, base: string, models: DiscoveredModel[]): void {
-	const missing = models.filter((model) => !ctx?.modelRegistry?.find?.(source.provider, model.id));
-	if (!missing.length) return;
 	const byId = new Map(existingModels(ctx?.modelRegistry, source.provider).map((model) => [model.id, model]));
-	for (const model of missing) byId.set(model.id, toProviderModel(model));
+	for (const model of models) byId.set(model.id, toProviderModel(model));
 	pi.registerProvider(source.provider, {
 		name: source.provider,
 		baseUrl: providerBaseUrl(source, base),
@@ -353,22 +369,25 @@ export function virtualModelDefinition(
 		name: "Dynamic (auto)",
 		thinkingLevels: ["off"],
 		input: ["text"],
-		contextWindow: 128_000,
-		maxTokens: 32_000,
+		contextWindow: 16_000,
+		maxTokens: 4_000,
 		async route(request, ctx) {
 			const level = request.failed?.thinkingLevel ?? request.previous?.thinkingLevel ?? request.thinkingLevel ?? "off";
 			const previous = request.previous?.model;
-			if (request.reason === "retry" && request.failed?.model) {
+			const overflow = /context size|context length|overflow/i.test(String(request.failed?.message?.errorMessage || ""));
+			if (request.reason === "retry" && request.failed?.model && !overflow) {
 				return { model: request.failed.model, thinkingLevel: level };
 			}
-			if (request.reason === "continuation" && previous) {
+			if (request.reason === "continuation" && previous && !overflow) {
 				return { model: previous, thinkingLevel: level };
 			}
 			const candidates = await candidatesFor(ctx, request.signal);
-			if (keepCachedModel(request.reason, previous, candidates)) {
-				return { model: previous!, thinkingLevel: level };
+			const needed = messageTokens(request.messages) + 4000;
+			const fitting = candidates.filter((candidate) => (candidate.discovered.contextWindow || 0) >= needed);
+			if (!overflow && previous && fitting.some((candidate) => candidate.model.provider === previous.provider && candidate.model.id === previous.id)) {
+				return { model: previous, thinkingLevel: level };
 			}
-			const best = pickBest(candidates);
+			const best = chooseForContext(candidates, needed);
 			const model = best?.model || previous || physicalFallback(ctx);
 			if (!model) throw new Error("dynamic-model-picker: no physical model available");
 			return { model, thinkingLevel: level };

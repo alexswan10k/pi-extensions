@@ -44,6 +44,13 @@ assert.deepEqual(
 	}).map((m) => [m.id, m.contextWindow]),
 	[["qwen3.8-27b", 131072]],
 );
+assert.equal(
+	mod.parseModels(lmSource, {
+		models: [{ type: "llm", key: "lfm3-vl-2b", loaded_instances: [{ config: { context_length: 64000, parallel: 4 } }] }],
+	})[0].contextWindow,
+	16000,
+	"LM Studio splits context across parallel slots",
+);
 assert.deepEqual(
 	mod.parseModels(unSource, {
 		data: [
@@ -182,7 +189,7 @@ try {
 	assert.equal(registered.get("unsloth").apiKey, "key");
 	assert.equal(registered.get("unsloth").authHeader, true);
 	assert.equal(registered.get("unsloth").baseUrl, "http://un:8888/v1");
-	assert.equal(registered.has("lmstudio"), false, "a provider whose models all resolve needs no registration");
+	assert.equal(registered.get("lmstudio").baseUrl, "http://ls:1234/v1/", "a responding server always becomes the provider base URL");
 
 	await handler({ reason: "resume" }, ctx);
 	const savedArgv = process.argv;
@@ -204,7 +211,7 @@ try {
 	delete process.env.TEST_TOKEN;
 }
 
-const cand = (id, provider) => ({ model: { provider, id }, discovered: { id }, source: { provider }, base: "http://x", order: 0 });
+const cand = (id, provider, contextWindow) => ({ model: { provider, id }, discovered: { id, ...(contextWindow ? { contextWindow } : {}) }, source: { provider }, base: "http://x", order: 0 });
 assert.equal(mod.keepCachedModel("user", { provider: "lmstudio", id: "qwen3.8-9b" }, [cand("qwen3.8-9b", "lmstudio")]), true);
 assert.equal(mod.keepCachedModel("user", { provider: "lmstudio", id: "qwen3.8-9b" }, [cand("unsloth/27b", "unsloth")]), false);
 assert.equal(mod.keepCachedModel("continuation", { provider: "x", id: "y" }, []), true);
@@ -213,6 +220,27 @@ assert.equal(mod.keepCachedModel("user", undefined, []), false);
 assert.equal(mod.isVirtual({ api: "pi-virtual" }), true);
 assert.equal(mod.isVirtual({ provider: "dynamic", id: "auto" }), true);
 assert.equal(mod.isVirtual({ provider: "unsloth", id: "x" }), false);
+assert.equal(mod.messageTokens([{ role: "system", content: "x".repeat(40000) }]), 10008);
+
+const small = cand("lfm3-vl-2b", "lmstudio", 16000);
+const big = cand("unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "unsloth", 131072);
+assert.equal(mod.chooseForContext([small, big], 20000), big, "a long prompt avoids a 16k-slot model");
+assert.equal(mod.chooseForContext([small, big], 5000), small, "a short prompt uses the normal ranking");
+
+const urlStub = stubFetch();
+urlStub.routes.set("http://un:8888/api/inference/loaded-models", () =>
+	urlStub.ok({ data: [{ id: "unsloth/GLM-5.3-Flash-GGUF", loaded: true, context_length: 1048576 }] }),
+);
+const alreadyKnown = [{ provider: "unsloth", id: "unsloth/GLM-5.3-Flash-GGUF", name: "GLM", input: ["text"], cost: {}, contextWindow: 1048576, maxTokens: 32000 }];
+const providerCalls = [];
+await mod.collectCandidates(
+	{ registerProvider: (name, config) => providerCalls.push({ name, config }) },
+	{ modelRegistry: { find: (p, id) => alreadyKnown.find((m) => m.provider === p && m.id === id), getAll: () => alreadyKnown } },
+	[unSource],
+	urlStub.fetchImpl,
+);
+assert.equal(providerCalls.length, 1, "a responding provider is registered even when every model was already known");
+assert.equal(providerCalls[0].config.baseUrl, "http://un:8888/v1", "the stale Tailscale URL is replaced");
 
 process.env.DYNAMIC_MODEL_PICKER_CONFIG = integrationConfig;
 const routerFetch = stubFetch();
@@ -284,6 +312,42 @@ try {
 	await cachedRouter.route(request("user"), routerCtx);
 	await cachedRouter.route(request("user"), routerCtx);
 	assert.equal(counted.calls.length, 1, "discovery is cached across requests within the TTL");
+} finally {
+	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
+}
+
+process.env.DYNAMIC_MODEL_PICKER_CONFIG = integrationConfig;
+const bigStub = stubFetch();
+bigStub.routes.set("http://un:8888/api/inference/loaded-models", () =>
+	bigStub.ok({ data: [{ id: "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q2_K_XL", loaded: true, context_length: 131072 }] }),
+);
+bigStub.routes.set("http://ls:1234/api/v1/models", () =>
+	bigStub.ok({ models: [{ type: "llm", key: "lfm3-vl-2b", loaded_instances: [{ config: { context_length: 64000, parallel: 4 } }] }] }),
+);
+const bigRegistry = [
+	{ provider: "unsloth", id: "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q2_K_XL", name: "DeepSeek", input: ["text"], cost: {}, contextWindow: 131072, maxTokens: 32000 },
+	{ provider: "lmstudio", id: "lfm3-vl-2b", name: "LFM2", input: ["text"], cost: {}, contextWindow: 16000, maxTokens: 4000 },
+];
+const bigCtx = {
+	model: { provider: "dynamic", id: "auto", api: "pi-virtual" },
+	modelRegistry: {
+		find: (p, id) => bigRegistry.find((m) => m.provider === p && m.id === id),
+		getAll: () => bigRegistry,
+	},
+};
+const longMessages = [{ role: "system", content: "x".repeat(100000) }, { role: "user", content: "go" }];
+const bigRouter = mod.virtualModelDefinition({ registerProvider: () => {} }, bigStub.fetchImpl, 0);
+try {
+	const routed = await bigRouter.route({ model: bigCtx.model, thinkingLevel: "off", reason: "user", messages: longMessages }, bigCtx);
+	assert.equal(routed.model.id, "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q2_K_XL", "a long prompt routes away from the 16k-slot model");
+	const retried = await bigRouter.route({
+		model: bigCtx.model,
+		thinkingLevel: "off",
+		reason: "retry",
+		messages: longMessages,
+		failed: { model: bigRegistry[1], thinkingLevel: "off", message: { errorMessage: '{"message":"Context size has been exceeded."}' } },
+	}, bigCtx);
+	assert.equal(retried.model.id, "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q2_K_XL", "a context-overflow retry switches model");
 } finally {
 	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
 }

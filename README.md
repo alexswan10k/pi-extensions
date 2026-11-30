@@ -344,7 +344,14 @@ turns and direct requests (e.g. compaction summaries), with a five-second
 discovery cache. A model that already answered is kept when it is still loaded —
 cache beats a slightly bigger model — and tool follow-ups (`continuation`) and
 retries stay on the model that handled the turn. If nothing is loaded, it falls
-back to the previous model or the first physical model in pi's catalog.
+back to the previous model or the first physical model in pi's catalog. A prompt
+that will not fit the routed model's context is sent to the loaded model with
+the largest window instead, and a `Context size has been exceeded` retry re-routes.
+LM Studio's context is divided by its `parallel` slot count (a 64k instance with
+four slots is treated as 16k), so a small model is never handed a prompt it
+cannot hold. The responding server URL is applied to the provider at startup,
+replacing a stale configured URL (e.g. a loopback-only Unsloth behind a refused
+Tailscale address).
 
 ## Test
 
