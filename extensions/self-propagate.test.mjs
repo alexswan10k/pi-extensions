@@ -86,7 +86,7 @@ assert.equal(s1.activeTools.includes("memory_store"), true, "memory tool active 
 assert.equal(s1.activeTools.includes("goal_set"), false, "goal tool hidden until goal opt-in");
 assert.equal(s1.activeTools.includes("wake_defer"), true, "deferral tool active with the default idle nudge");
 await s1.events.before_agent_start({ systemPrompt: "base" }, s1.ctx); // persists the fresh defaults
-assert.equal(s1.readMemory().budgetRatio, 0.65, "aggressive ceiling is the default");
+assert.equal(s1.readMemory().budgetTokens, null, "default ceiling is window minus headroom");
 assert.equal(s1.readMemory().keepAwakeMinutes, 0, "repeating wake cron off by default");
 assert.equal(s1.readMemory().idleCompactMinutes, 45, "one idle self-compact nudge after 45m by default");
 assert.equal(s1.readMemory().goalSeedRequested, false, "no goal by default");
@@ -95,7 +95,7 @@ assert.ok(globalThis.__pi_self_propagate_timer_v1__, "idle-nudge watchdog instal
 // The original flow applies checkpoints at turn end. That is now an explicit policy, so phase 1 sets it.
 await s1.commands["self-propagate"].handler("checkpoint policy always", s1.ctx);
 await s1.commands["self-propagate"].handler("on here", s1.ctx);
-await s1.commands["self-propagate"].handler("budget 0.7", s1.ctx);
+await s1.commands["self-propagate"].handler("budget 70k", s1.ctx);
 await s1.commands["self-propagate"].handler("wake once 10", s1.ctx);
 await s1.commands["self-propagate"].handler("wake every 5", s1.ctx);
 assert.equal(s1.activeTools.includes("goal_set"), true, "goal_set declared after opt-in");
@@ -115,7 +115,7 @@ await s1.tools.self_compact.execute("t3", {
 
 let mem = s1.readMemory();
 assert.equal(mem.enabled, true, "enabled persisted");
-assert.equal(mem.budgetRatio, 0.7, "budget persisted");
+assert.equal(mem.budgetTokens, 70000, "budget persisted");
 assert.equal(mem.idleCompactMinutes, 10, "idle persisted");
 assert.equal(mem.keepAwakeMinutes, 5, "keep-awake persisted");
 assert.equal(mem.anchorEntryId, "e3", "anchor persisted");
@@ -150,7 +150,7 @@ assert.equal(s2.readMemory().overBudgetTurns, 1, "grace counter persisted");
 await s2.commands["self-propagate"].handler("status", s2.ctx);
 const statusOut = notified(s2);
 assert.match(statusOut, /ENABLED/, "status: enabled restored");
-assert.match(statusOut, /ceiling 70%/, "status bar uses restored ceiling");
+assert.match(statusOut, /ceiling override/, "status bar uses restored ceiling override");
 assert.match(statusOut, /wake every 5m/, "wake-every restored");
 assert.match(statusOut, /wake once 10m/, "wake-once restored");
 assert.match(statusOut, /seeded/, "goal restored");
@@ -393,7 +393,7 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
   // Big prefix: 28k tokens vs the 15k bootstrap floor => gate = 25k => over.
   const s13 = boot("s13b", { tokens: 28000 });
   await s13.commands["self-propagate"].handler("on", s13.ctx);
-  await s13.commands["self-propagate"].handler("budget 0.5", s13.ctx); // headroom so 28k < ceiling
+  await s13.commands["self-propagate"].handler("budget 50k", s13.ctx); // headroom so 28k < ceiling
   await s13.tools.wake_defer.execute("g1", { minutes: 300, summary: "waiting for the CI run to finish" }, undefined, undefined, s13.ctx);
   const m13 = s13.readMemory();
   assert.ok(m13.wakeDeferredUntil > Date.now() + 290 * 60_000, "the 300m deferral the model asked for is honored in full");
@@ -415,11 +415,11 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
 const s12 = boot("sess-ceiling", { model: { contextWindow: 200000 } });
 await s12.events.session_start({}, s12.ctx);
 await s12.commands["self-propagate"].handler("on", s12.ctx);
-await s12.commands["self-propagate"].handler("budget 0.5", s12.ctx);
+await s12.commands["self-propagate"].handler("budget 50k", s12.ctx);
 const p1 = await s12.events.before_agent_start({ systemPrompt: "base" }, s12.ctx);
 const p2 = await s12.events.before_agent_start({ systemPrompt: "base" }, s12.ctx);
 assert.equal(p1.systemPrompt, p2.systemPrompt, "protocol head is byte-stable turn to turn");
-assert.match(p1.systemPrompt, /100k tokens/, "ceiling = 50% of the 200k window");
+assert.match(p1.systemPrompt, /50k tokens \(of the 200k-token/, "override 50k is the ceiling in a 200k window");
 assert.match(p1.systemPrompt, /pi's own context bar/i, "the two percentage bases are distinguished");
 assert.match(p1.systemPrompt, /wake_defer/, "deferral tool is documented in the protocol");
 assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or 5k\+ above the post-compact floor/, "protocol teaches the relative pressure gate");
@@ -455,20 +455,20 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 // ---- Phase 13: legacy files keep their grace/idle, junk scalars fall back ----
 {
   const file = path.join(dir, ".pi", "memory", "sess-legacy.json");
-  fs.writeFileSync(file, JSON.stringify({ enabled: true, budgetRatio: 0.85 }));
+  fs.writeFileSync(file, JSON.stringify({ enabled: true, budgetRatio: 0.85 })); // old fraction: ignored now
   const s = boot("sess-legacy");
   await s.events.session_start({}, s.ctx);
   await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
   assert.equal(s.readMemory().graceTurns, 5, "legacy opt-in keeps the 5-turn grace");
   assert.equal(s.readMemory().idleCompactMinutes, 15, "legacy opt-in keeps the 15m idle nudge");
-  assert.equal(s.readMemory().budgetRatio, 0.85, "legacy ceiling unchanged");
+  assert.equal(s.readMemory().budgetTokens, null, "legacy fraction ignored; window minus headroom");
 
   const junkFile = path.join(dir, ".pi", "memory", "sess-junk.json");
-  fs.writeFileSync(junkFile, JSON.stringify({ enabled: true, budgetRatio: "nope", cacheFloorTokens: "x" }));
+  fs.writeFileSync(junkFile, JSON.stringify({ enabled: true, budgetTokens: "nope", cacheFloorTokens: "x" }));
   const j = boot("sess-junk");
   await j.events.session_start({}, j.ctx);
   await j.events.before_agent_start({ systemPrompt: "base" }, j.ctx);
-  assert.equal(j.readMemory().budgetRatio, 0.65, "NaN budget falls back to the default");
+  assert.equal(j.readMemory().budgetTokens, null, "NaN budget falls back to the default");
   assert.equal(j.readMemory().cacheFloorTokens, 20000, "NaN floor falls back to bootstrap");
 }
 
@@ -494,7 +494,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   const file = path.join(dir, ".pi", "memory", "sess-reset.json");
   fs.writeFileSync(file, JSON.stringify({
     enabled: false,
-    budgetRatio: 0.85,
+    budgetTokens: 85000,
     pinnedContext: { text: "KEEP THE GOAL", source: "user", updatedAt: "2026-01-01" },
     kv: { keep: { key: "keep", title: "Keep", body: "KEEP THE NOTE", updatedAt: "2026-01-01" } },
   }));
@@ -503,7 +503,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
   await s.commands["self-propagate"].handler("reset", s.ctx);
   const m = s.readMemory();
   assert.equal(m.enabled, true, "reset re-enables");
-  assert.equal(m.budgetRatio, 0.65, "reset applies the aggressive ceiling");
+  assert.equal(m.budgetTokens, null, "reset applies the default ceiling");
   assert.equal(m.graceTurns, 2, "reset applies the 2-turn grace");
   assert.equal(m.idleCompactMinutes, 45, "reset applies the 45m idle nudge");
   assert.equal(m.keepAwakeMinutes, 0, "no repeating cron after reset");
@@ -698,22 +698,22 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   await auto.events.session_start({}, auto.ctx);
   await auto.commands["self-propagate"].handler("on", auto.ctx);
   const head = await auto.events.before_agent_start({ systemPrompt: "base" }, auto.ctx);
-  assert.match(head.systemPrompt, /budget: 65k tokens \(65% of the 100k-token/, "ceiling uses the routed window, not the 16k virtual placeholder");
+  assert.match(head.systemPrompt, /budget: 90k tokens \(of the 100k-token/, "ceiling uses the routed window, not the 16k virtual placeholder");
 
   // after a compaction pi reports tokens: null; the budget reads the floor, not zero
   const nul = boot("sess-null-usage", { tokens: null });
   await nul.events.session_start({}, nul.ctx);
   await nul.commands["self-propagate"].handler("status", nul.ctx);
-  assert.match(notified(nul), /\(20000\/65000 tokens/, "null usage counts as the post-compact floor (bootstrap 20k), not 0");
+  assert.match(notified(nul), /\(20000\/90000 tokens/, "null usage counts as the post-compact floor (bootstrap 20k), not 0");
 }
 
 // ---- Phase 21: state lives in the session file: migration, dedupe, branch-local ----
 {
   // migration: an old .pi/memory file is read once and written into the session
-  fs.writeFileSync(path.join(dir, ".pi", "memory", "sess-migrate.json"), JSON.stringify({ enabled: true, budgetRatio: 0.55, kv: { k1: { title: "t", body: "b", updatedAt: "x" } } }));
+  fs.writeFileSync(path.join(dir, ".pi", "memory", "sess-migrate.json"), JSON.stringify({ enabled: true, budgetTokens: 55000, kv: { k1: { title: "t", body: "b", updatedAt: "x" } } }));
   const mg = boot("sess-migrate");
   await mg.events.session_start({}, mg.ctx);
-  assert.equal(mg.readMemory().budgetRatio, 0.55, "legacy budget migrated");
+  assert.equal(mg.readMemory().budgetTokens, 55000, "stored budget carried over");
   assert.equal(mg.readMemory().kv.k1.title, "t", "legacy KV migrated");
   assert.ok(fs.existsSync(path.join(dir, ".pi", "memory", "sess-migrate.json")), "legacy file is left in place");
   const entries = () => branches.get("sess-migrate").filter((e) => e.customType === "self_propagate_state").length;
@@ -726,7 +726,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   const before = entries();
   await mg.events.before_agent_start({ systemPrompt: "base" }, mg.ctx);
   assert.equal(entries(), before, "unchanged saves append nothing");
-  await mg.commands["self-propagate"].handler("budget 0.6", mg.ctx);
+  await mg.commands["self-propagate"].handler("budget 60k", mg.ctx);
   assert.equal(entries(), before + 1, "a real change appends one entry");
 
   // branch-local: a fork restores the state that was current on that path
@@ -734,7 +734,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   const beforeChange = forkBranch.slice(0, forkBranch.length - 1);
   const fk = boot("sess-fork", { branch: beforeChange });
   await fk.events.session_start({}, fk.ctx);
-  assert.equal(fk.readMemory().budgetRatio, 0.55, "fork before the budget change restores the earlier budget");
+  assert.equal(fk.readMemory().budgetTokens, 55000, "fork before the budget change restores the earlier budget");
 }
 
 // ---- Phase 22: the checkpoint subcommand groups the proposal controls -------------
@@ -777,6 +777,32 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   const restarted = boot("sess-project");
   await restarted.events.session_start({}, restarted.ctx);
   assert.equal(restarted.readMemory().settleCompact, true, "a stored settle choice survives a restart");
+}
+
+// ---- Phase 24: the ceiling is min(override, window); Orca bots default to 64k ----
+{
+  process.env.ORCA_BOT_TOOLS_TOKEN = "test-token";
+  let botBig, botSmall;
+  try {
+    botBig = boot("sess-bot-budget", { window: 200000 });
+    await botBig.events.session_start({}, botBig.ctx);
+    botSmall = boot("sess-bot-small", { window: 50000 });
+    await botSmall.events.session_start({}, botSmall.ctx);
+  } finally {
+    delete process.env.ORCA_BOT_TOOLS_TOKEN;
+  }
+  await botBig.events.before_agent_start({ systemPrompt: "base" }, botBig.ctx); // first turn persists the defaults
+  assert.equal(botBig.readMemory().budgetTokens, 64000, "a bot starts with a 64k override");
+  const bigHead = await botBig.events.before_agent_start({ systemPrompt: "base" }, botBig.ctx);
+  assert.match(bigHead.systemPrompt, /64k tokens \(of the 200k-token/, "64k override is the ceiling in a big window");
+  await botSmall.events.before_agent_start({ systemPrompt: "base" }, botSmall.ctx);
+  const smallHead = await botSmall.events.before_agent_start({ systemPrompt: "base" }, botSmall.ctx);
+  assert.match(smallHead.systemPrompt, /50k tokens \(of the 50k-token/, "min(64k, window): a 50k window caps the ceiling at 50k");
+
+  const plain = boot("sess-plain-budget", { window: 200000 });
+  await plain.events.session_start({}, plain.ctx);
+  await plain.events.before_agent_start({ systemPrompt: "base" }, plain.ctx);
+  assert.equal(plain.readMemory().budgetTokens ?? null, null, "a project agent defaults to window minus headroom");
 }
 
 console.log("self-propagate: all durability asserts pass");

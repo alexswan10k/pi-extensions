@@ -15,11 +15,12 @@ const MAX_ORIGIN_TURN_CHARS = 12000;
 const MAX_PIN_CHARS = 12000;
 const DEFAULT_GRACE_TURNS = 2;
 const LEGACY_GRACE_TURNS = 5; // sessions that opted in under the old default keep their longer grace
-// Default-on compaction: the ceiling is a fraction of the physical window, so
-// a 200k model gives a 130k effective budget (notice 65k / warning 97.5k /
-// critical 130k). Goal stays opt-in; the only default wake is one idle nudge
-// after 45m, never the repeating keep-awake cron.
-const DEFAULT_BUDGET_RATIO = 0.65;
+// The ceiling is the whole physical window minus headroom, so the final checkpoint has room
+// to be written. Orca bots default to an absolute 64k ceiling instead. Goal stays opt-in; the
+// only default wake is one idle nudge after 45m, never the repeating keep-awake cron.
+const HEADROOM_TOKENS = 10_000;
+const BOT_BUDGET_TOKENS = 64_000;
+const MIN_BUDGET_TOKENS = 4_000;
 const DEFAULT_IDLE_COMPACT_MINUTES = 45;
 // The local KV cache survives roughly 10-15m of silence. Under 10m we call it warm.
 const CACHE_WARM_MS = 10 * 60_000;
@@ -69,12 +70,18 @@ function windowOf(ctx: ExtensionContext): number {
   return 128000;
 }
 
+/** The effective ceiling: min(override, window) if an override is set, else window minus headroom. */
+function ceilingOf(window: number, persisted: PersistedSessionState): number {
+  if (persisted.budgetTokens) return Math.max(1, Math.min(persisted.budgetTokens, window));
+  return Math.max(1, window - HEADROOM_TOKENS);
+}
+
 function renderProtocolBlock(ctx: ExtensionContext, persisted: PersistedSessionState): string {
   const window = windowOf(ctx);
-  const ceiling = Math.floor(window * persisted.budgetRatio);
+  const ceiling = ceilingOf(window, persisted);
   return (
     `\n\n## Self-Propagation & Context Protocol\n` +
-    `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (${Math.round(persisted.budgetRatio * 100)}% of the ${Math.round(window / 1000)}k-token model window). [Context: ...] tool tags, the footer and <self_propagate_budget> alerts are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
+    `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (of the ${Math.round(window / 1000)}k-token model window). [Context: ...] tool tags, the footer and <self_propagate_budget> alerts are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
     `- Persistent Working Memory: use \`memory_store\` or \`self_compact.memoryUpserts\` for durable facts that survive compaction (current count: see /self-propagate status).\n` +
     `- Session goal: if one is set, it is re-baked into every self-propagate checkpoint. Manage it with \`/self-propagate goal\` (opt-in; off by default).\n` +
     `- When calling \`self_compact\`, the user decides when your checkpoint applies, and until then your full window stays. Once applied, your \`summary\` plus the session goal and working memory ride the head of future requests. Your \`summary\` must contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
@@ -99,7 +106,7 @@ interface PinnedContext {
 
 interface PersistedSessionState {
   enabled: boolean;
-  budgetRatio: number; // Fraction of physical model contextWindow treated as 100% budget (default 0.65)
+  budgetTokens: number | null; // absolute ceiling override; null = window minus headroom (Orca bots: 64k)
   keepAwakeMinutes: number; // 0 = disabled (default)
   idleCompactMinutes: number; // 45 = one self-compact nudge after 45m idle (default); 0 = off
   settleCompact: boolean;
@@ -198,7 +205,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     sessionId: "default",
     persisted: {
       enabled: true,
-      budgetRatio: DEFAULT_BUDGET_RATIO,
+      budgetTokens: null,
       keepAwakeMinutes: 0,
       idleCompactMinutes: DEFAULT_IDLE_COMPACT_MINUTES,
       settleCompact: false,
@@ -337,7 +344,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         const legacy = typeof raw.graceTurns !== "number";
         state.persisted = {
           enabled: Boolean(raw.enabled ?? true),
-          budgetRatio: safeNum(raw.budgetRatio, DEFAULT_BUDGET_RATIO, 0.3, 0.95),
+          budgetTokens: Number.isFinite(Number(raw.budgetTokens)) && raw.budgetTokens != null
+            ? Math.min(10_000_000, Math.max(MIN_BUDGET_TOKENS, Math.round(Number(raw.budgetTokens))))
+            : null,
           keepAwakeMinutes: safeNum(raw.keepAwakeMinutes, 0, 0, 1440),
           idleCompactMinutes: safeNum(
             raw.idleCompactMinutes ?? (legacy ? LEGACY_IDLE_COMPACT_MINUTES : undefined),
@@ -379,7 +388,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
     state.persisted = {
       enabled: true,
-      budgetRatio: DEFAULT_BUDGET_RATIO,
+      budgetTokens: isOrcaBot(ctx.cwd) ? BOT_BUDGET_TOKENS : null,
       keepAwakeMinutes: 0,
       idleCompactMinutes: DEFAULT_IDLE_COMPACT_MINUTES,
       settleCompact: isOrcaBot(ctx.cwd),
@@ -576,9 +585,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   function getBudgetMetrics(ctx: ExtensionContext) {
     const usage = ctx.getContextUsage?.();
     const physicalWindow = windowOf(ctx);
-    const budgetCeiling = Math.floor(
-      physicalWindow * state.persisted.budgetRatio
-    );
+    const budgetCeiling = ceilingOf(physicalWindow, state.persisted);
     const floor = state.persisted.cacheFloorTokens;
     // After a compaction pi reports tokens: null until the next response. Zero would hide
     // the prefix, so the post-compact floor (system + tools + checkpoint) stands in for it.
@@ -1499,7 +1506,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     { value: "off", description: "Disable compaction; clears goal opt-in, wake timers, pending compaction" },
     { value: "reset", description: "Reset budget/grace/wake config to defaults; keeps goal, KV and checkpoint" },
     { value: "status", description: "Full state: budget bar, goal, anchor, KV store, timers" },
-    { value: "budget", description: "Set/show budget ceiling as fraction of model window (0.3–0.95, default 0.65)" },
+    { value: "budget", description: "Set/show the context ceiling: `budget 64k` | `budget <tokens>` | `budget off` (default: window minus 10k; Orca bots 64k)" },
     { value: "wake", description: "Idle nudge: `once <minutes>` (default 45m: self-compact once per idle streak) or `every <minutes>` (opt-in repeating cron) | `off` (clears deferral)" },
     { value: "settle", description: "Settle-time checkpoint proposal: `on|off|show` (off by default)" },
     { value: "checkpoint", description: "Checkpoints: `show` | `apply` | `dismiss` | `policy ask|cold|always|show` | `now`" },
@@ -1556,7 +1563,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return [
       "Self-Propagate",
       `  State    ${state.persisted.enabled ? "ENABLED" : "DISABLED"}`,
-      `  Budget   ${renderBudgetBar(budgetPercent)} ${budgetPercent}%  (${tokens}/${Math.round(budgetCeiling)} tokens; window ${physicalWindow}, ceiling ${Math.round(state.persisted.budgetRatio * 100)}%) — ${tier}`,
+      `  Budget   ${renderBudgetBar(budgetPercent)} ${budgetPercent}%  (${tokens}/${Math.round(budgetCeiling)} tokens; window ${physicalWindow}, ceiling ${state.persisted.budgetTokens ? "override" : "window minus headroom"}) — ${tier}`,
       `  Goal     ${pinDesc} | anchor: ${anchor}`,
       `  KV       ${kv}/${MAX_KV_ENTRIES} notes | file: .pi/memory/${currentSessionId(ctx).replace(/[^a-zA-Z0-9_-]/g, "_")}.json`,
       `  Timers   wake every ${state.persisted.keepAwakeMinutes > 0 ? `${state.persisted.keepAwakeMinutes}m` : "off"} | wake once ${state.persisted.idleCompactMinutes > 0 ? `${state.persisted.idleCompactMinutes}m` : "off"} | settle ${state.persisted.settleCompact ? "on" : "off"}${deferDesc}`,
@@ -1577,10 +1584,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  on here            Also opt into a goal seeded from your latest user message",
       "                     (the seed floor is 1 turn).",
       "  off                Disable; clears goal opt-in, wake timers, pending compaction.",
-      "  reset              Restore default config (65% ceiling, 2 grace turns, 45m idle",
+      "  reset              Restore default config (window minus 10k ceiling, 2 grace turns, 45m idle",
       "                     nudge, no repeating cron). Keeps goal, KV and checkpoint state.",
       "  status             Full state: budget bar, goal, anchor, KV, timers.",
-      "  budget <0.3-0.95>  Effective ceiling as fraction of model window (default 0.65).",
+      "  budget <64k|tokens|off>  Context ceiling in tokens. Default: window minus 10k headroom (Orca bots: 64k).",
       "                     No argument prints the current value.",
       "  wake once <minutes>",
       "                     DEFAULT 45m. Once per idle streak, after N minutes idle",
@@ -1631,7 +1638,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("self-propagate", {
     description:
-      "Self-propagation (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /self-propagate help | on [here] | off | reset | status | budget <0.3-0.95> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | checkpoint <show|apply|dismiss|policy|now>",
+      "Self-propagation (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /self-propagate help | on [here] | off | reset | status | budget <64k|tokens|off> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | checkpoint <show|apply|dismiss|policy|now>",
     getArgumentCompletions: (prefix: string) => {
       const lower = prefix.toLowerCase();
       const firstSpace = lower.indexOf(" ");
@@ -1652,7 +1659,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       if (first === "on")
         return suggest(["here"], () => "Seed the goal from your latest user message");
       if (first === "budget")
-        return suggest(["0.5", "0.65", "0.7", "0.85"], (v) => `Ceiling ${Math.round(parseFloat(v) * 100)}% of model window`);
+        return suggest(["64k", "128k", "off"], (v) => (v === "off" ? "Window minus 10k headroom (default)" : `Ceiling ${v} tokens`));
       if (first === "settle")
         return suggest(["on", "off", "show"], (v) =>
           v === "show" ? "Show the current value" : `Settle-time compaction poke ${v}`
@@ -1752,7 +1759,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         ensureGlobalWatchdog();
         updateFooterStatus(ctx);
         ctx.ui.notify(
-          `Self-propagation ENABLED (compaction ${Math.round(state.persisted.budgetRatio * 100)}% ceiling${state.persisted.anchorEntryId ? ", anchor: current turn" : ""}). /self-propagate status for details, /self-propagate help for usage.${seedNote}${goalNote}`,
+          `Self-propagation ENABLED (ceiling ${Math.round(ceilingOf(windowOf(ctx), state.persisted) / 1000)}k tokens${state.persisted.anchorEntryId ? ", anchor: current turn" : ""}). /self-propagate status for details, /self-propagate help for usage.${seedNote}${goalNote}`,
           "info"
         );
         return;
@@ -1777,7 +1784,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
       if (sub === "reset") {
         state.persisted.enabled = true;
-        state.persisted.budgetRatio = DEFAULT_BUDGET_RATIO;
+        state.persisted.budgetTokens = isOrcaBot(ctx.cwd) ? BOT_BUDGET_TOKENS : null;
         state.persisted.graceTurns = DEFAULT_GRACE_TURNS;
         state.persisted.keepAwakeMinutes = 0;
         state.persisted.idleCompactMinutes = DEFAULT_IDLE_COMPACT_MINUTES;
@@ -1793,29 +1800,38 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         ensureGlobalWatchdog();
         updateFooterStatus(ctx);
         ctx.ui.notify(
-          `Config reset to defaults: ${Math.round(DEFAULT_BUDGET_RATIO * 100)}% ceiling, ${DEFAULT_GRACE_TURNS} grace turns, settle poke on, ${DEFAULT_IDLE_COMPACT_MINUTES}m idle nudge, repeating cron off. Goal, KV notes and checkpoint state kept.`,
+          `Config reset to defaults: window minus ${HEADROOM_TOKENS / 1000}k ceiling (Orca bots 64k), ${DEFAULT_GRACE_TURNS} grace turns, settle poke on, ${DEFAULT_IDLE_COMPACT_MINUTES}m idle nudge, repeating cron off. Goal, KV notes and checkpoint state kept.`,
           "info"
         );
         return;
       }
 
       if (sub === "budget") {
-        if (!parts[1]) {
+        const window = windowOf(ctx);
+        const arg = (parts[1] || "").toLowerCase();
+        if (!arg) {
+          const cur = ceilingOf(window, state.persisted);
           ctx.ui.notify(
-            `Budget ceiling is ${Math.round(state.persisted.budgetRatio * 100)}% of model window. Set it with /self-propagate budget <0.3-0.95> (e.g. 0.65).`,
+            `Budget ceiling is ${Math.round(cur / 1000)}k tokens (${state.persisted.budgetTokens ? "override" : `window ${Math.round(window / 1000)}k minus ${HEADROOM_TOKENS / 1000}k headroom`}). Set with /self-propagate budget <64k|tokens|off>.`,
             "info"
           );
           return;
         }
-        const val = parseFloat(parts[1]);
-        if (isNaN(val) || val < 0.3 || val > 0.95) {
-          ctx.ui.notify("Budget ratio must be between 0.30 and 0.95 (e.g. 0.65).", "warning");
-          return;
+        if (arg === "off") {
+          state.persisted.budgetTokens = null;
+        } else {
+          const m = /^(\d+(?:\.\d+)?)(k?)$/.exec(arg);
+          const tokens = m ? Math.round(Number(m[1]) * (m[2] ? 1000 : 1)) : NaN;
+          if (!Number.isFinite(tokens) || tokens < MIN_BUDGET_TOKENS) {
+            ctx.ui.notify(`Budget must be a token count of at least ${MIN_BUDGET_TOKENS / 1000}k (e.g. 64k), or off.`, "warning");
+            return;
+          }
+          state.persisted.budgetTokens = tokens;
         }
-        state.persisted.budgetRatio = val;
         saveState(ctx);
         updateFooterStatus(ctx);
-        ctx.ui.notify(`Budget ceiling set to ${Math.round(val * 100)}% of model window.`, "info");
+        const cur = ceilingOf(window, state.persisted);
+        ctx.ui.notify(`Budget ceiling ${arg === "off" ? "back to window minus headroom" : "set"}: ${Math.round(cur / 1000)}k tokens.`, "info");
         return;
       }
 
