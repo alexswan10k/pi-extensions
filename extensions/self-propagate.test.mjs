@@ -93,7 +93,7 @@ assert.equal(s1.readMemory().goalSeedRequested, false, "no goal by default");
 assert.ok(globalThis.__pi_self_propagate_timer_v1__, "idle-nudge watchdog installed by default");
 
 // The original flow applies checkpoints at turn end. That is now an explicit policy, so phase 1 sets it.
-await s1.commands["self-propagate"].handler("policy always", s1.ctx);
+await s1.commands["self-propagate"].handler("checkpoint policy always", s1.ctx);
 await s1.commands["self-propagate"].handler("on here", s1.ctx);
 await s1.commands["self-propagate"].handler("budget 0.7", s1.ctx);
 await s1.commands["self-propagate"].handler("wake once 10", s1.ctx);
@@ -161,7 +161,7 @@ const proposalTool = await toolCall(s2, "bash");
 assert.notEqual(proposalTool?.block, true, "a restored proposal does not block tools");
 
 // `compact` no-ops while a checkpoint is pending (its force path is asserted after agent_end)
-await s2.commands["self-propagate"].handler("compact", s2.ctx);
+await s2.commands["self-propagate"].handler("checkpoint now", s2.ctx);
 assert.match(notified(s2), /already queued/i, "compact reports the pending checkpoint instead of steering");
 
 // Checkpoint composition is verified through the elision itself: agent_end
@@ -214,7 +214,7 @@ const unblocked = await toolCall(s2, "bash");
 assert.equal(unblocked?.block, undefined, "tools unblocked after checkpoint executed");
 
 // Compact-command: user forces a checkpoint request (steer); not blocked by empty queue
-await s2.commands["self-propagate"].handler("compact", s2.ctx);
+await s2.commands["self-propagate"].handler("checkpoint now", s2.ctx);
 assert.match(s2.sent.at(-1).msg, /force_compact/, "compact sends a force_compact steer");
 // clear the queue bookkeeping — no checkpoint is pending right now
 assert.equal(s2.readMemory().pendingCompaction, null);
@@ -269,12 +269,12 @@ assert.equal(s3.activeTools.includes("goal_set"), false, "corrupt file: goal sta
 const s4 = boot("sess-b");
 await s4.events.session_start({}, s4.ctx);
 assert.equal(fs.existsSync(path.join(dir, ".pi", "memory", "sess-b.json")), false, "other sessions get no reuse of this session's memory file");
-await s4.commands["self-propagate"].handler("compact", s4.ctx);
+await s4.commands["self-propagate"].handler("checkpoint now", s4.ctx);
 assert.match(s4.sent.at(-1).msg, /force_compact/, "compact works by default, no opt-in needed");
 await s4.commands["self-propagate"].handler("goal", s4.ctx);
 assert.match(notified(s4), /No goal set/i, "goal reports none by default instead of refusing");
 await s4.commands["self-propagate"].handler("off", s4.ctx);
-await s4.commands["self-propagate"].handler("compact", s4.ctx);
+await s4.commands["self-propagate"].handler("checkpoint now", s4.ctx);
 assert.match(notified(s4), /disabled/i, "compact refuses while disabled");
 await s4.commands["self-propagate"].handler("goal", s4.ctx);
 assert.match(notified(s4), /disabled/i, "goal refuses while disabled");
@@ -342,7 +342,7 @@ assert.doesNotMatch(skipOut.systemPrompt, /No session goal set/, "skip disables 
 fs.writeFileSync(path.join(dir, ".pi", "memory", "sess-fail.json"), JSON.stringify({ enabled: true }));
 const s10 = boot("sess-fail");
 await s10.events.session_start({}, s10.ctx);
-await s10.commands["self-propagate"].handler("policy always", s10.ctx);
+await s10.commands["self-propagate"].handler("checkpoint policy always", s10.ctx);
 assert.equal(s10.activeTools.includes("wake_defer"), true, "wake_defer declared with the default 45m idle nudge");
 await s10.tools.self_compact.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false }, undefined, undefined, s10.ctx);
 assert.equal(s10.readMemory().proposal?.summary, "mid-flight checkpoint", "checkpoint proposed at tool time");
@@ -441,7 +441,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 {
   const s = boot("sess-off");
   await s.events.session_start({}, s.ctx);
-  await s.commands["self-propagate"].handler("policy always", s.ctx);
+  await s.commands["self-propagate"].handler("checkpoint policy always", s.ctx);
   await s.tools.self_compact.execute("o1", { summary: "off/on elision", continueAfter: false }, undefined, undefined, s.ctx);
   await s.events.agent_end({}, s.ctx);
   const msgs = BRANCH.map((e) => e.message);
@@ -579,7 +579,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
     const compacted = boot("sess-settle-compacted", { tokens: 30000 });
     await compacted.events.session_start({}, compacted.ctx);
     await compacted.commands["self-propagate"].handler("settle on", compacted.ctx);
-    await compacted.commands["self-propagate"].handler("policy always", compacted.ctx);
+    await compacted.commands["self-propagate"].handler("checkpoint policy always", compacted.ctx);
     await compacted.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "work" }, compacted.ctx);
     await compacted.events.agent_settled({ aborted: false }, compacted.ctx);
     assert.equal(compacted.sent.length, 1, "settle pokes");
@@ -642,7 +642,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   // the conversation keeps going; the proposal still cuts at the point it was made
   branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "more work after the proposal" } });
   branch.push({ id: "e5", type: "message", message: { role: "user", content: "and one more question" } });
-  await pr.commands["self-propagate"].handler("apply", pr.ctx);
+  await pr.commands["self-propagate"].handler("checkpoint apply", pr.ctx);
   const applied = pr.readMemory().cut;
   assert.ok(applied, "apply cuts the checkpoint");
   assert.equal(applied.prefixCount, 3, "cut stays at the proposal point, not the live end");
@@ -654,7 +654,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   const dm = boot("sess-dismiss", { tokens: 40000 });
   await dm.events.session_start({}, dm.ctx);
   await dm.tools.self_compact.execute("d1", { summary: "dropped", continueAfter: false }, undefined, undefined, dm.ctx);
-  await dm.commands["self-propagate"].handler("dismiss", dm.ctx);
+  await dm.commands["self-propagate"].handler("checkpoint dismiss", dm.ctx);
   assert.equal(dm.readMemory().proposal, null, "dismiss clears the proposal");
   await dm.events.agent_end({}, dm.ctx);
   assert.equal(dm.readMemory().cut, null, "dismissed proposal never applies");
@@ -669,7 +669,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   try {
     const warm = boot("sess-cold-warm", { tokens: 40000 });
     await warm.events.session_start({}, warm.ctx);
-    await warm.commands["self-propagate"].handler("policy cold", warm.ctx);
+    await warm.commands["self-propagate"].handler("checkpoint policy cold", warm.ctx);
     await warm.events.before_agent_start({ systemPrompt: "base" }, warm.ctx);
     await warm.tools.self_compact.execute("w1", { summary: "warm one", continueAfter: false }, undefined, undefined, warm.ctx);
     await warm.events.agent_end({}, warm.ctx);
@@ -682,7 +682,7 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
 
     const forced = boot("sess-manual", { tokens: 40000 });
     await forced.events.session_start({}, forced.ctx);
-    await forced.commands["self-propagate"].handler("compact", forced.ctx);
+    await forced.commands["self-propagate"].handler("checkpoint now", forced.ctx);
     await forced.tools.self_compact.execute("m1", { summary: "manual compact", continueAfter: false }, undefined, undefined, forced.ctx);
     await forced.events.agent_end({}, forced.ctx);
     assert.ok(forced.readMemory().cut, "/self-propagate compact applies at turn end, regardless of policy");
@@ -742,8 +742,8 @@ clearInterval(globalThis.__pi_self_propagate_timer_v1__);
   const ck = boot("sess-checkpoint", { tokens: 40000 });
   await ck.events.session_start({}, ck.ctx);
   await ck.tools.self_compact.execute("k1", { summary: "via checkpoint", continueAfter: false }, undefined, undefined, ck.ctx);
-  await ck.commands["self-propagate"].handler("checkpoint", ck.ctx);
-  assert.match(notified(ck), /Checkpoint proposed/, "checkpoint alone shows the proposal");
+  await ck.commands["self-propagate"].handler("checkpoint show", ck.ctx);
+  assert.match(notified(ck), /Checkpoint proposed at \d{1,2}:\d{2}.* \(just now\)/, "checkpoint show carries the time it was proposed");
   await ck.commands["self-propagate"].handler("checkpoint policy cold", ck.ctx);
   assert.equal(ck.readMemory().policy, "cold", "checkpoint policy sets the policy");
   await ck.commands["self-propagate"].handler("checkpoint policy always", ck.ctx);
