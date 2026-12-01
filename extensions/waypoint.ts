@@ -22,8 +22,6 @@ const HEADROOM_TOKENS = 10_000;
 const BOT_BUDGET_TOKENS = 64_000;
 const MIN_BUDGET_TOKENS = 4_000;
 const DEFAULT_IDLE_COMPACT_MINUTES = 45;
-// The local KV cache survives roughly 10-15m of silence. Under 10m we call it warm.
-const CACHE_WARM_MS = 10 * 60_000;
 // Session-file entry type that holds the whole waypoint state. Pi writes these to the
 // session JSONL and keeps them out of the model context (only message-like entries reach it).
 const STATE_ENTRY = "waypoint_state";
@@ -123,7 +121,7 @@ interface PersistedSessionState {
   // queued checkpoint. Ephemeral execution flags (isBusy/isCompacting) are NOT here.
   pendingCompaction: PendingCompaction | null;
   proposal: Proposal | null; // a checkpoint the model proposed; applies only when the user (or policy) says so
-  policy: "ask" | "cold" | "always"; // ask: user decides; cold: apply only when the cache is cold; always: apply at turn end
+  policy: "ask" | "cold" | "always"; // cold (default): probe the cache before the next turn, apply if cold; ask: user decides; always: apply at turn end
   cut: CutCheckpoint | null;
   overBudgetTurns: number;
   idleCompactWarned: boolean;
@@ -173,11 +171,15 @@ interface RuntimeState {
   isCompacting: boolean;
   forceApplyNext: boolean; // set by /waypoint checkpoint now: the next proposal applies at turn end
   awaitingFloorMeasurement: boolean; // measure the floor on the next request after a compaction
+  probeNextRequest: boolean; // this run's first request probes the cache before it is sent (never persisted)
+  contextBody: any[] | null; // the transcript as the `context` hook received it, before any elision (never persisted)
   lastActiveAt: number; // idle clock: reset at every session start, never persisted
   latestCtx: ExtensionContext | null;
 }
 
 const GLOBAL_TIMER_KEY = "__pi_waypoint_timer_v1__";
+// Waypoint's own steering messages start with one of these tags. Anchored, so a user who types the name mid-sentence is still an incoming message.
+const WAYPOINT_POKE = /^\s*<(settle_compact_poke|waypoint_resume|force_compact|keep_awake_tick)[\s>]/;
 const SETTLE_COMPACT_POKE =
   `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents), call \`checkpoint\` with continueAfter: false now so the session can be torn down safely; otherwise do nothing.</settle_compact_poke>`;
 
@@ -224,7 +226,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       kv: {},
       pendingCompaction: null,
       proposal: null,
-      policy: "ask",
+      policy: "cold",
       cut: null,
       overBudgetTurns: 0,
       idleCompactWarned: false,
@@ -236,6 +238,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     isCompacting: false,
     forceApplyNext: false,
     awaitingFloorMeasurement: false,
+    probeNextRequest: false,
+    contextBody: null,
     lastActiveAt: Date.now(),
     latestCtx: null,
   };
@@ -317,7 +321,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                 announced: Boolean(rawProp.announced),
               }
             : null;
-        const policy = ["ask", "cold", "always"].includes(raw.policy) ? raw.policy : "ask";
+        const policy = ["ask", "cold", "always"].includes(raw.policy) ? raw.policy : "cold";
         const rawCut = raw.cut;
         const cut: CutCheckpoint | null =
           rawCut &&
@@ -408,7 +412,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       kv: {},
       pendingCompaction: null,
       proposal: null,
-      policy: "ask",
+      policy: "cold",
       cut: null,
       overBudgetTurns: 0,
       idleCompactWarned: false,
@@ -596,28 +600,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return "";
   }
 
-  // Count of context-visible (non-system) messages pi derives from a branch —
-  // mirrors sessionEntryToContextMessages(): message/custom_message/
-  // branch_summary/compaction entries yield 1 visible message each, system
-  // messages are excluded (pi restores the prompt separately).
-  function visibleMessageCount(branch: any[]): number {
-    let n = 0;
-    for (const e of branch ?? []) {
-      if (!e || typeof e !== "object") continue;
-      if (e.type === "message") {
-        if (e.message?.role === "system") continue;
-        n += 1;
-      } else if (
-        e.type === "custom_message" ||
-        e.type === "branch_summary" ||
-        e.type === "compaction"
-      ) {
-        n += 1;
-      }
-    }
-    return n;
-  }
-
   // The branch's last context-visible message — used to validate that the
   // stored cut boundary still lines up with the transcript at elision time.
   function anchorOfBranch(branch: any[]): { role: string; sample: string } | null {
@@ -640,7 +622,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         role = "compactionSummary";
         text = String(e.summary ?? "");
       }
-      if (role && text) return { role, sample: text.slice(-200) };
+      if (role) return { role, sample: text.slice(-200) };
     }
     return null;
   }
@@ -971,26 +953,48 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   }
 
   // --- Proposals: the model proposes a checkpoint, the user decides when it applies ---
-  function branchSnapshot(ctx: ExtensionContext): CutSnapshot | null {
-    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
-    const prefixCount = visibleMessageCount(branch);
-    const anchor = anchorOfBranch(branch);
-    return prefixCount > 0 && anchor ? { prefixCount, anchorRole: anchor.role, anchorSample: anchor.sample } : null;
+  // The cut boundary is the last point where no tool call is left unanswered. A tool call and its
+  // result are one unit: a cut between them keeps a result whose call is gone, which providers reject.
+  // Mid-turn, the checkpoint's own call is still open, so the boundary falls before its message.
+  function isVisibleEntry(e: any): boolean {
+    if (!e || typeof e !== "object") return false;
+    if (e.type === "message") return e.message?.role !== "system";
+    return e.type === "custom_message" || e.type === "branch_summary" || e.type === "compaction";
   }
 
-  function cacheWarm(): { warm: boolean; idleMin: number } {
-    const idleMs = Date.now() - state.lastActiveAt;
-    return { warm: idleMs < CACHE_WARM_MS, idleMin: Math.round(idleMs / 60_000) };
+  function answeredBoundary(visible: any[]): number {
+    const open = new Set<string>();
+    let safe = 0;
+    visible.forEach((e, i) => {
+      const m = e?.type === "message" ? e.message : null;
+      // A user message means the model is answering that, so an earlier tool call with no result is orphaned.
+      if (m?.role === "user") open.clear();
+      if (m?.role === "assistant" && Array.isArray(m.content)) {
+        for (const b of m.content) if (b?.type === "toolCall" && typeof b.id === "string") open.add(b.id);
+      } else if (m?.role === "toolResult" && typeof m.toolCallId === "string") {
+        open.delete(m.toolCallId);
+      }
+      if (open.size === 0) safe = i + 1;
+    });
+    return safe;
+  }
+
+  function branchSnapshot(ctx: ExtensionContext): CutSnapshot | null {
+    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
+    const visible = branch.filter(isVisibleEntry);
+    const prefixCount = answeredBoundary(visible);
+    const anchor = prefixCount > 0 ? anchorOfBranch(visible.slice(0, prefixCount)) : null;
+    return anchor ? { prefixCount, anchorRole: anchor.role, anchorSample: anchor.sample } : null;
   }
 
   function decisionText(ctx: ExtensionContext, p: Proposal): string {
     const { tokens, floorTokens } = getBudgetMetrics(ctx);
     const k = (n: number) => `${Math.round(n / 1000)}k`;
-    const { warm, idleMin } = cacheWarm();
-    const cache = warm
-      ? `Cache is WARM (last active ${idleMin}m ago): keeping costs nothing now; applying re-reads ~${k(floorTokens)} on the next request instead of hitting cache.`
-      : `Cache is COLD (idle ${idleMin}m): the next request re-reads ~${k(tokens)} either way; applying cuts that to ~${k(floorTokens)}, so applying is the cheap choice.`;
-    return `Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${cache} /waypoint checkpoint apply to compact now, checkpoint dismiss to drop it, or keep working uncompacted.`;
+    const when =
+      state.persisted.policy === "cold"
+        ? "Before your next turn the cache is probed: cold, the checkpoint is applied; warm, the turn goes out uncompacted."
+        : "Nothing is applied until you decide.";
+    return `Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${when} /waypoint checkpoint apply to compact now, checkpoint dismiss to drop it, or keep working uncompacted.`;
   }
 
   function propose(ctx: ExtensionContext, job: PendingCompaction, applyOnProposal: boolean): void {
@@ -1032,7 +1036,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // `context` hook do the elision from here on. No pi compaction entry is
   // written — the transcript file stays whole; the checkpoint is persisted in
   // .pi/memory and the window shrinks on the next request.
-  function applyQueuedCut(ctx: ExtensionContext, job: PendingCompaction): void {
+  function applyQueuedCut(ctx: ExtensionContext, job: PendingCompaction, deliver = true): void {
     const { checkpoint, kvKeys, degraded } = renderCheckpoint(ctx, job);
 
     const snap = job.snapshot ?? branchSnapshot(ctx);
@@ -1071,6 +1075,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
     saveState(ctx);
     updateFooterStatus(ctx);
+    if (!deliver) return; // applied in the middle of a turn: the turn itself carries on
 
     if (job.continueAfter) {
       const resumeText =
@@ -1082,6 +1087,146 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     } else {
       ctx.ui?.notify?.("Self-compaction complete (agent paused).", "info");
     }
+  }
+
+  // --- Cache probe: is the prompt cache of the last request still there? ---
+  // Before a new user turn is sent, the transcript the last request used (everything before the
+  // last assistant message) is re-sent through pi's own conversion with a one-token output cap.
+  // Three guards keep it honest: the probe's token count must match the last request's own usage
+  // (so a probe that is not the same request is never trusted), a probe that is not answered within
+  // the budget counts as cold (so a cold prefix is never replayed to the end), and nothing else is
+  // reconstructed by hand.
+  type CacheProbe = { state: "warm" | "cold" | "unknown"; reason: string };
+
+  // A warm cache answers a one-token probe almost at once: only the tail is processed. A cold prefix
+  // is re-read first, so a probe still waiting after this long is cold, and it is stopped there.
+  const PROBE_BUDGET_MS = 3_000;
+  // The probe sends the full prefix, so it should match exactly. This slack only allows for the provider
+  // counting a few tokens differently; a larger shortfall means a different request.
+  const PROBE_REWIND_TOKENS = 4_000;
+  const promptTokensOf = (u: any): number => (Number(u?.input) || 0) + (Number(u?.cacheRead) || 0) + (Number(u?.cacheWrite) || 0);
+
+  const STANDARD_ROLES = new Set(["system", "user", "assistant", "toolResult"]);
+  let llmConverter: ((messages: any[]) => any[]) | null | undefined; // undefined = not loaded yet
+  async function loadLlmConverter(): Promise<((messages: any[]) => any[]) | null> {
+    if (llmConverter !== undefined) return llmConverter;
+    try {
+      // Pi converts the transcript to provider messages after `context_with_system`; the probe must do the same.
+      const pc: any = await import("@earendil-works/pi-coding-agent");
+      llmConverter = typeof pc.convertToLlm === "function" ? pc.convertToLlm : null;
+    } catch {
+      llmConverter = null; // no pi runtime (e.g. tests): only plain transcripts can be probed
+    }
+    return llmConverter;
+  }
+
+  async function probeCache(ctx: ExtensionContext, messages: any[]): Promise<CacheProbe> {
+    const registry: any = (ctx as any).modelRegistry;
+    const model: any = ctx.model;
+    if (!model || typeof registry?.streamSimple !== "function") {
+      return { state: "unknown", reason: "no model access" };
+    }
+    let end = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === "assistant") {
+        end = i;
+        break;
+      }
+    }
+    if (end <= 0) return { state: "unknown", reason: "no earlier request to match" };
+    // The last assistant message is the answer to the request whose prompt is the prefix before it.
+    const previousTokens = promptTokensOf(messages[end]?.usage);
+    const prefix = messages.slice(0, end);
+    const converter = await loadLlmConverter();
+    if (!converter && !prefix.every((m) => STANDARD_ROLES.has(m?.role))) {
+      return { state: "unknown", reason: "cannot convert the transcript" };
+    }
+    const llm = converter ? converter(prefix) : prefix;
+    const level = (pi as any).getThinkingLevel?.();
+    // Does this provider report cache fields at all? pi's parsers fill missing fields with 0, so
+    // only a non-zero cache figure in the transcript proves the provider reports them.
+    const reportsCache = messages.some(
+      (m) => m?.role === "assistant" && (Number(m.usage?.cacheRead) > 0 || Number(m.usage?.cacheWrite) > 0)
+    );
+
+    const controller = new AbortController();
+    const forward = () => controller.abort();
+    ctx.signal?.addEventListener?.("abort", forward);
+    let budgetTimer: any;
+    // The budget is enforced here, not by the abort alone: a provider that ignores the signal still ends at the budget.
+    const budget = new Promise<"budget">((resolve) => {
+      budgetTimer = setTimeout(() => {
+        controller.abort();
+        resolve("budget");
+      }, PROBE_BUDGET_MS);
+    });
+    const started = Date.now();
+    try {
+      const answer: Promise<any> = registry
+        .streamSimple(model, { messages: llm }, {
+          maxTokens: 1,
+          maxRetries: 0,
+          disableContinuation: true,
+          signal: controller.signal,
+          sessionId: (ctx as any).sessionManager?.getSessionId?.(),
+          ...(level && level !== "off" ? { reasoning: level } : {}),
+        })
+        .result();
+      const reply: any = await Promise.race([answer, budget]);
+      if (reply === "budget") return { state: "cold", reason: `no answer within ${PROBE_BUDGET_MS / 1000}s` };
+      if (reply?.stopReason === "error") return { state: "unknown", reason: "the probe request failed" };
+      if (reply?.stopReason === "aborted") return { state: "unknown", reason: "the probe was aborted" };
+      const u = reply?.usage ?? {};
+      const read = Number(u.cacheRead) || 0;
+      const write = Number(u.cacheWrite) || 0;
+      const promptTokens = promptTokensOf(u);
+      if (previousTokens > 0 && promptTokens > 0 && (promptTokens > previousTokens || previousTokens - promptTokens > PROBE_REWIND_TOKENS)) {
+        return {
+          state: "unknown",
+          reason: `the probe is ${promptTokens} prompt tokens but the last request was ${previousTokens}, so it is not the same prefix`,
+        };
+      }
+      if (reportsCache || read + write > 0) {
+        if (promptTokens <= 0) return { state: "unknown", reason: "the probe reported no prompt size" };
+        // Reported cache fields: a warm entry covers (nearly) the whole prefix. A reported miss is cold.
+        const warm = read >= 0.9 * promptTokens;
+        return { state: warm ? "warm" : "cold", reason: `${read} of ${promptTokens} prefix tokens cached, ${write} written` };
+      }
+      // No cache fields in this provider's answers: the answer inside the budget is the only evidence.
+      const seconds = ((Date.now() - started) / 1000).toFixed(1);
+      return { state: "warm", reason: `answered in ${seconds}s; this provider reports no cache fields, so speed is the evidence` };
+    } catch (err: any) {
+      return { state: "unknown", reason: String(err?.message ?? err) };
+    } finally {
+      clearTimeout(budgetTimer);
+      ctx.signal?.removeEventListener?.("abort", forward);
+    }
+  }
+
+  // Apply the proposed checkpoint to the request that is about to go out. The body is the
+  // transcript as the `context` hook received it, so the cut is recorded against the same
+  // boundary a later `context` hook will verify. Returns the messages to send, or undefined.
+  function cutForRequest(ctx: ExtensionContext, messages: any[]): { messages: any[] } | undefined {
+    const body = state.contextBody;
+    if (!Array.isArray(body)) {
+      ctx.ui?.notify?.("waypoint: cannot apply the checkpoint before this turn (no transcript captured); it stays proposed.", "warning");
+      return undefined;
+    }
+    const p = state.persisted.proposal;
+    if (!p || !applyProposal(ctx)) return undefined;
+    applyQueuedCut(ctx, state.persisted.pendingCompaction!, false);
+    const cut = state.persisted.cut;
+    if (!cut) return undefined;
+    const head = messages[0]?.role === "system" ? [messages[0]] : [];
+    const last = cut.prefixCount > 0 ? body[cut.prefixCount - 1] : undefined;
+    const intact = cut.prefixCount > 0 && body.length >= cut.prefixCount && !!last && last.role === cut.anchorRole && messageSample(last).endsWith(cut.anchorSample);
+    if (!intact) {
+      state.persisted.cut = null;
+      saveState(ctx);
+      ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was not applied and the history is sent in full.", "warning");
+      return undefined;
+    }
+    return { messages: [...head, checkpointMessage(cut), ...body.slice(cut.prefixCount)] };
   }
 
   // Execute queued checkpoint as soon as the agent turn settles
@@ -1680,9 +1825,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  checkpoint apply   Apply the proposed checkpoint now.",
       "  checkpoint dismiss Drop it; keep working uncompacted.",
       "  checkpoint policy ask|cold|always|show",
-      "                     ask (default): you decide. cold: apply once the KV cache has gone cold",
-      "                     (a cold cache re-reads the prefix anyway, so compacting then is cheap).",
-      "                     always: apply at turn end.",
+      "                     cold (default): before your next turn, re-send the last request's prefix",
+      "                     as a 1-token probe; apply the checkpoint only if the cache answers cold (a",
+      "                     cold cache re-reads the prefix anyway, so compacting then is cheap). Warm:",
+      "                     the turn carries on uncompacted. ask: you decide. always: apply at turn end.",
       "  checkpoint now     Ask the agent to checkpoint now and apply it at turn end.",
       "  settings init      Write .pi/waypoint.json from this session. It then applies at every session start.",
       "  settings show      Whether that file is in use, and the current values.",
@@ -2295,25 +2441,15 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.latestCtx = ctx;
     state.isBusy = true;
     state.persisted.idleCompactWarned = false;
-    // Read the cache state BEFORE the clock moves: this is the moment the next request
-    // would have to re-read a cold prefix, so a cold-policy proposal applies now, before it is sent.
-    const coldNow = !cacheWarm().warm;
-    if (state.persisted.proposal && state.persisted.policy === "cold" && coldNow && !state.isCompacting) {
-      if (applyProposal(ctx)) {
-        state.isCompacting = true;
-        try {
-          applyQueuedCut(ctx, state.persisted.pendingCompaction!);
-        } finally {
-          state.isCompacting = false;
-        }
-      }
-    }
+    // Under the cold policy, the next request is probed (see context_with_system) before it is sent.
+    const incoming = !WAYPOINT_POKE.test(String((event as any)?.prompt ?? ""));
+    state.probeNextRequest = incoming && Boolean(state.persisted.proposal) && state.persisted.policy === "cold";
     state.lastActiveAt = Date.now();
     const prompt = (event as any)?.prompt;
     if (
       (event as any)?.messageType === "user" &&
       typeof prompt === "string" &&
-      !/(settle_compact_poke|waypoint_resume|force_compact|keep_awake_tick)/.test(prompt)
+      !WAYPOINT_POKE.test(prompt)
     ) {
       state.persisted.settleNudgePending = false;
       state.persisted.settleCompacted = false;
@@ -2448,9 +2584,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // user/agent re-establish it with a fresh checkpoint once context grows.
   pi.on("context", (event: any, ctx: ExtensionContext) => {
     if (!state.persisted.enabled) return;
+    const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
+    state.contextBody = msgs; // the transcript before this hook elides it, for a cut applied later in this request
     const cut = state.persisted.cut;
     if (!cut) return;
-    const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
     const idx = cut.prefixCount - 1;
     const last = idx >= 0 ? msgs[idx] : undefined;
     const intact =
@@ -2470,6 +2607,31 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "warning"
     );
     return { messages: [checkpoint, ...msgs] };
+  });
+
+  // The first request of a turn, once the transcript is final (pi restores the prompt and tools
+  // here). Under the cold policy, a pending checkpoint is applied only if the cache has gone cold:
+  // the probe re-sends the prefix the last request used, and its answer decides.
+  pi.on("context_with_system", async (event: any, ctx: ExtensionContext) => {
+    if (!state.probeNextRequest) return;
+    state.probeNextRequest = false;
+    if (!state.persisted.enabled || !state.persisted.proposal) return;
+    const messages: any[] = Array.isArray(event?.messages) ? event.messages : [];
+    const probe = await probeCache(ctx, messages);
+    if (probe.state === "unknown") {
+      ctx.ui?.notify?.(
+        `Checkpoint kept for your decision: the cache could not be probed (${probe.reason}). /waypoint checkpoint apply compacts now.`,
+        "warning"
+      );
+      return;
+    }
+    if (probe.state === "warm") {
+      ctx.ui?.notify?.(`Cache warm (${probe.reason}): this turn carries on uncompacted.`, "info");
+      return;
+    }
+    const out = cutForRequest(ctx, messages);
+    if (out) ctx.ui?.notify?.(`Cache cold (${probe.reason}): applied the checkpoint before this turn.`, "info");
+    return out;
   });
 
   // Execute queued checkpoint as soon as the agent turn settles
