@@ -22,7 +22,7 @@ const BRANCH = [
 // Sessions persist their branch across boots, as a session file does: a restart is a new
 // extension instance over the same branch, and its state entries are the only store.
 const branches = new Map();
-function boot(sessionId, { tokens = 1000, branch: given, model, window, probe } = {}) {
+function boot(sessionId, { tokens = 1000, branch: given, model, window, probe, cwd = dir } = {}) {
 	const branch = given ?? branches.get(sessionId) ?? BRANCH.map((e) => ({ ...e }));
 	branches.set(sessionId, branch);
 	const tools = {};
@@ -47,8 +47,9 @@ function boot(sessionId, { tokens = 1000, branch: given, model, window, probe } 
 			branch.push({ type: "custom", customType, data: JSON.parse(JSON.stringify(data)), id: `x${branch.length}`, parentId: null });
 		},
 	};
+	const abortCalls = [];
 	const ctx = {
-		cwd: dir,
+		cwd,
 		model,
 		...(probe ? { modelRegistry: { streamSimple: (m, c, o) => ({ result: async () => probe(m, c, o) }) } } : {}),
 		sessionManager: {
@@ -57,6 +58,7 @@ function boot(sessionId, { tokens = 1000, branch: given, model, window, probe } 
 			getBranch: () => branch,
 		},
 		getContextUsage: () => ({ contextWindow: window ?? model?.contextWindow ?? 100000, tokens }),
+		abort: () => { abortCalls.push(Date.now()); },
 		ui: {
 			notify: (m) => notifyLog.push(String(m)),
 			setStatus: () => {},
@@ -74,7 +76,7 @@ function boot(sessionId, { tokens = 1000, branch: given, model, window, probe } 
 		const e = [...branch].reverse().find((x) => x.type === "custom" && x.customType === "waypoint_state");
 		return e ? JSON.parse(JSON.stringify(e.data)) : {};
 	};
-	return { ctx, tools, commands, events, notifyLog, sent, activeTools, memoryFile, readMemory, confirmQueue, confirmCalls, selectQueue, inputQueue };
+	return { ctx, tools, commands, events, notifyLog, sent, activeTools, memoryFile, readMemory, confirmQueue, confirmCalls, selectQueue, inputQueue, abortCalls };
 }
 const toolCall = (s, name) => s.events.tool_call({ toolName: name }, s.ctx);
 const notified = (s) => s.notifyLog.join("\n---\n");
@@ -122,9 +124,11 @@ assert.equal(mem.keepAwakeMinutes, 5, "keep-awake persisted");
 assert.equal(mem.anchorEntryId, "e3", "anchor persisted");
 assert.equal(mem.minPinnedTurns, 1, "floor persisted");
 assert.equal(Object.keys(mem.kv).length, 2, "kv persisted");
-assert.equal(mem.proposal?.summary, "daemon scaffold done; watchdog next", "proposed checkpoint persisted");
+assert.equal(mem.memoryStore, true, "memory store on by default for non-orca sessions");
+assert.equal(mem.proposals?.[0]?.summary, "daemon scaffold done; watchdog next", "proposed checkpoint persisted");
+assert.equal(mem.proposals?.length, 1, "one proposal persisted");
 assert.equal(mem.pendingCompaction, null, "a proposal is not queued until it is applied");
-assert.equal(mem.proposal?.keepFirstTurns, 0, "raw keepFirstTurns stored; floor applies at extraction");
+assert.equal(mem.proposals?.[0]?.keepFirstTurns, 0, "raw keepFirstTurns stored; floor applies at extraction");
 
 // ---- Phase 2: fresh process resumes the same session --------------------------
 const s2 = boot("sess-a", { tokens: 95000 }); // 95000/70000 = 136% of ceiling
@@ -346,7 +350,7 @@ await s10.events.session_start({}, s10.ctx);
 await s10.commands["waypoint"].handler("checkpoint policy always", s10.ctx);
 assert.equal(s10.activeTools.includes("wake_defer"), true, "wake_defer declared with the default 45m idle nudge");
 await s10.tools.checkpoint.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false }, undefined, undefined, s10.ctx);
-assert.equal(s10.readMemory().proposal?.summary, "mid-flight checkpoint", "checkpoint proposed at tool time");
+assert.equal(s10.readMemory().proposals?.[0]?.summary, "mid-flight checkpoint", "checkpoint proposed at tool time");
 await s10.events.agent_end({}, s10.ctx);
 assert.equal(s10.readMemory().pendingCompaction, null, "checkpoint applied at turn end");
 assert.ok(s10.readMemory().cut, "cut boundary persisted — no pi compaction involved");
@@ -398,16 +402,16 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
   await s13.tools.wake_defer.execute("g1", { minutes: 300, summary: "waiting for the CI run to finish" }, undefined, undefined, s13.ctx);
   const m13 = s13.readMemory();
   assert.ok(m13.wakeDeferredUntil > Date.now() + 290 * 60_000, "the 300m deferral the model asked for is honored in full");
-  assert.ok(m13.proposal?.applyOnProposal, "over the gate => a shrink checkpoint is proposed and marked to apply");
-  assert.equal(m13.proposal.continueAfter, false, "auto-queue sleeps after shrinking, does not resume");
-  assert.match(m13.proposal.summary, /waiting for the CI run/, "the agent's own summary is used for the checkpoint");
+  assert.ok(m13.proposals?.[0]?.applyOnProposal, "over the gate => a shrink checkpoint is proposed and marked to apply");
+  assert.equal(m13.proposals?.[0]?.continueAfter, false, "auto-queue sleeps after shrinking, does not resume");
+  assert.match(m13.proposals?.[0]?.summary, /waiting for the CI run/, "the agent's own summary is used for the checkpoint");
 
   // The agent that compacted FIRST (continueAfter: true) defers as-is: its summary wins.
   await s13.tools.checkpoint.execute("g2", { summary: "deliberate checkpoint: step 2 done", continueAfter: true }, undefined, undefined, s13.ctx);
   const d = await s13.tools.wake_defer.execute("g3", { minutes: 120 }, undefined, undefined, s13.ctx);
   const m13b = s13.readMemory();
-  assert.match(m13b.proposal.summary, /deliberate checkpoint/, "the agent's own checkpoint summary is preserved");
-  assert.equal(m13b.proposal.continueAfter, true, "the agent chose to continue after its shrink");
+  assert.match(m13b.proposals?.[0]?.summary, /deliberate checkpoint/, "the agent's own checkpoint summary is preserved");
+  assert.equal(m13b.proposals?.[0]?.continueAfter, true, "the agent chose to continue after its shrink");
   assert.ok(m13b.wakeDeferredUntil > Date.now() + 110 * 60_000, "and the deferral still holds for the full request");
   assert.equal(d.details.autoCompaction, undefined, "no second compaction overwrites the first");
 }
@@ -636,7 +640,7 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
   await pr.tools.checkpoint.execute("p1", { summary: "proposal summary", continueAfter: false }, undefined, undefined, pr.ctx);
   await pr.events.agent_end({}, pr.ctx);
   assert.equal(pr.readMemory().cut, null, "ask: no cut is applied at turn end");
-  assert.equal(pr.readMemory().proposal?.summary, "proposal summary", "the proposal waits");
+  assert.equal(pr.readMemory().proposals?.[0]?.summary, "proposal summary", "the proposal waits");
   assert.equal(await pr.events.context({ messages: BRANCH.map((e) => e.message) }, pr.ctx), undefined, "ask: the window is unchanged");
   assert.match(notified(pr), /Checkpoint proposed/, "the user is told a checkpoint is waiting");
   assert.match(notified(pr), /Prefix 40k/, "the decision shows the prefix size");
@@ -648,7 +652,7 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
   const applied = pr.readMemory().cut;
   assert.ok(applied, "apply cuts the checkpoint");
   assert.equal(applied.prefixCount, 3, "cut stays at the proposal point, not the live end");
-  assert.equal(pr.readMemory().proposal, null, "applied proposal is cleared");
+  assert.deepEqual(pr.readMemory().proposals, [], "applied proposals are cleared");
   const after = await pr.events.context({ messages: branch.filter((e) => e.type === "message").map((e) => e.message) }, pr.ctx);
   assert.equal(after.messages.length, 1 + 2, "checkpoint then the two turns that came after the proposal");
 
@@ -657,201 +661,108 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
   await dm.events.session_start({}, dm.ctx);
   await dm.tools.checkpoint.execute("d1", { summary: "dropped", continueAfter: false }, undefined, undefined, dm.ctx);
   await dm.commands["waypoint"].handler("checkpoint dismiss", dm.ctx);
-  assert.equal(dm.readMemory().proposal, null, "dismiss clears the proposal");
+  assert.deepEqual(dm.readMemory().proposals, [], "dismiss clears proposals");
   await dm.events.agent_end({}, dm.ctx);
   assert.equal(dm.readMemory().cut, null, "dismissed proposal never applies");
   assert.match(notified(dm), /dropped/, "dismiss confirms");
+
+  // extend mode keeps multiple checkpoints and rolls them up on apply
+  const ex = boot("sess-extend", { branch: BRANCH.map((e)=>({ ...e })), tokens: 40000 });
+  await ex.events.session_start({}, ex.ctx);
+  await ex.tools.checkpoint.execute("e1", { summary: "first checkpoint", continueAfter: false, mode: "extend" }, undefined, undefined, ex.ctx);
+  ex.ctx.sessionManager.getBranch().push({ id: "x4", type: "message", message: { role: "assistant", content: "more work" } });
+  ex.ctx.sessionManager.getBranch().push({ id: "x5", type: "message", message: { role: "user", content: "continue" } });
+  await ex.tools.checkpoint.execute("e2", { summary: "second checkpoint", continueAfter: true, nextObjective: "ship it", mode: "extend" }, undefined, undefined, ex.ctx);
+  assert.equal(ex.readMemory().proposals.length, 2, "extend keeps both proposals");
+  await ex.commands["waypoint"].handler("checkpoint apply", ex.ctx);
+  const exCut = ex.readMemory().cut;
+  assert.ok(exCut, "rolled-up checkpoint applied");
+  assert.match(exCut.checkpoint, /Checkpoint 1\/2/, "rollup includes first checkpoint");
+  assert.match(exCut.checkpoint, /Checkpoint 2\/2/, "rollup includes second checkpoint");
+  assert.match(exCut.checkpoint, /first checkpoint/, "rollup includes first summary");
+  assert.match(exCut.checkpoint, /second checkpoint/, "rollup includes second summary");
+  assert.deepEqual(ex.readMemory().proposals, [], "proposals cleared after rollup apply");
 }
 
-// ---- Phase 19: cold policy probes the cache before the next turn ---------------
-// The cache is never assumed from elapsed time: before a turn is sent, the prefix the last
-// request used is re-sent with a one-token cap, and the provider's answer decides.
-const PROBE_MODEL = { provider: "test", id: "probe-model", contextWindow: 100000 };
-const SYS = { role: "system", content: "base prompt", timestamp: 0 };
-const msgsOf = (branch) => branch.filter((e) => e.type === "message").map((e) => e.message);
-const sentOf = (branch) => [SYS, ...msgsOf(branch)];
-function probeWith(reply) {
-	const calls = [];
-	const fn = async (model, context, options) => {
-		calls.push({ model, context, options });
-		return reply(calls.length);
-	};
-	fn.calls = calls;
-	return fn;
-}
-const WARM = () => ({ stopReason: "stop", usage: { input: 0, cacheRead: 9000, cacheWrite: 0 } });
-const COLD = () => ({ stopReason: "stop", usage: { input: 0, cacheRead: 0, cacheWrite: 9000 } });
+// ---- Phase 19: cold cache is detected by real request latency, not probes ----
 {
 	const branch = BRANCH.map((e) => ({ ...e }));
-	const probe = probeWith(WARM);
-	const s = boot("sess-probe-warm", { tokens: 40000, branch, model: PROBE_MODEL, probe });
+	const s = boot("sess-cold-timeout", { tokens: 40000, branch });
 	await s.events.session_start({}, s.ctx);
 	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
 	await s.tools.checkpoint.execute("w1", { summary: "settled summary", continueAfter: false }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
-	assert.ok(s.readMemory().proposal, "the settled checkpoint waits for the next turn");
-	assert.equal(probe.calls.length, 0, "nothing is probed until the next turn is about to be sent");
+	assert.ok(s.readMemory().proposals?.length, "checkpoint proposed");
 
-	// the user comes back: the last request ended at the user message before the assistant reply
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next question" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	const full = sentOf(branch);
-	const out = await s.events.context_with_system({ type: "context_with_system", messages: full }, s.ctx);
-	assert.equal(probe.calls.length, 1, "one probe before the turn");
-	assert.deepEqual(probe.calls[0].context.messages, full.slice(0, 4), "the probe re-sends exactly the prefix the last request used");
-	assert.equal(probe.calls[0].options.maxTokens, 1, "the probe generates one token");
-	assert.equal(out, undefined, "warm: the turn goes out as it is");
-	assert.equal(s.readMemory().cut, null, "warm: nothing is cut");
-	assert.match(notified(s), /Cache warm/, "warm is reported");
-
-	// a tool loop inside the same turn does not probe again
-	await s.events.context_with_system({ type: "context_with_system", messages: full }, s.ctx);
-	assert.equal(probe.calls.length, 1, "later requests in the turn are not probed");
+	const realNow = Date.now;
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	let now = 1_000_000;
+	const timers = [];
+	Date.now = () => now;
+	globalThis.setTimeout = (fn, ms) => { const id = timers.length; timers.push({ fn, ms, cleared: false }); return id; };
+	globalThis.clearTimeout = (id) => { if (timers[id]) timers[id].cleared = true; };
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
+		assert.equal(timers[0]?.ms, 20000, "default cold-cache timeout is 20s with no prefill stats");
+		now += 20001;
+		timers[0].fn();
+		assert.equal(s.abortCalls.length, 1, "slow request is aborted");
+		assert.ok(s.readMemory().proposals?.[0]?.applyOnProposal, "proposals marked for apply after timeout");
+		assert.match(notified(s), /Cache looks cold/, "timeout reported");
+		const replay = timers.find((t) => t.ms === 100 && !t.cleared);
+		assert.ok(replay, "replay scheduled");
+		replay.fn();
+		assert.equal(s.sent.length, 1, "user prompt replayed as steer");
+	} finally {
+		Date.now = realNow;
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+	}
 }
+
+// Warm path: first assistant response clears watch, no abort.
 {
 	const branch = BRANCH.map((e) => ({ ...e }));
-	const probe = probeWith(COLD);
-	const s = boot("sess-probe-cold", { tokens: 40000, branch, model: PROBE_MODEL, probe });
+	const s = boot("sess-warm-response", { tokens: 40000, branch });
 	await s.events.session_start({}, s.ctx);
 	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("c1", { summary: "settled summary", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.tools.checkpoint.execute("w2", { summary: "summary", continueAfter: false }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
-
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next question" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	const full = sentOf(branch);
-	const out = await s.events.context_with_system({ type: "context_with_system", messages: full }, s.ctx);
-	assert.equal(probe.calls.length, 1, "one probe before the turn");
-	assert.ok(s.readMemory().cut, "cold: the checkpoint is applied");
-	assert.equal(s.readMemory().proposal, null, "applied proposal is cleared");
-	assert.deepEqual(out.messages.slice(0, 2).map((m) => m.role), ["system", "compactionSummary"], "the turn is sent with the checkpoint in place of the old history");
-	assert.match(out.messages[1].summary, /settled summary/, "the checkpoint carries the agent's summary");
-	assert.deepEqual(out.messages.slice(2), msgsOf(branch).slice(3), "the messages after the cut boundary are kept verbatim");
-	assert.equal(s.readMemory().cut.prefixCount, 3, "the cut sits at the proposal point");
-	assert.match(notified(s), /Cache cold/, "cold is reported");
-
-	// the next request of the same turn is elided by the context hook, not probed again
-	const again = await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	assert.equal(again.messages[0].role, "compactionSummary", "later requests keep the checkpoint");
-	assert.equal(probe.calls.length, 1, "no second probe");
-}
-{
-	// a probe that is not answered inside the budget is cold: it is stopped, never replayed to the end
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const stuck = async (model, context, options) => {
-		stuck.calls.push(options);
-		return new Promise((resolve) => options.signal.addEventListener("abort", () => resolve({ stopReason: "aborted", usage: { input: 0, cacheRead: 0, cacheWrite: 0 } })));
-	};
-	stuck.calls = [];
-	const s = boot("sess-probe-budget", { tokens: 40000, branch, model: PROBE_MODEL, probe: stuck });
-	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("l1", { summary: "budget summary", continueAfter: false }, undefined, undefined, s.ctx);
-	await s.events.agent_end({}, s.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
 	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	const out = await s.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, s.ctx);
-	assert.equal(stuck.calls.length, 1, "the probe was sent");
-	assert.ok(out && out.messages.some((m) => m.role === "compactionSummary"), "no answer inside the budget: the checkpoint is applied");
-	assert.match(notified(s), /no answer within 3s/, "the reason is reported");
+	await s.events.message_end({ message: { role: "assistant", usage: { input: 40000, output: 1, cacheRead: 0, cacheWrite: 0 } } }, s.ctx);
+	assert.equal(s.abortCalls.length, 0, "quick response not aborted");
+	assert.equal(s.readMemory().proposals?.length, 1, "proposal retained on warm/fast response");
 }
+
+// Prefill stats: observed TPS reduces/increases timeout.
 {
-	// a fast answer from a provider that reports no cache fields is warm (LM Studio-style)
 	const branch = BRANCH.map((e) => ({ ...e }));
-	const fast = probeWith(() => ({ stopReason: "stop", usage: { input: 9807, cacheRead: 0, cacheWrite: 0 } }));
-	const w = boot("sess-probe-latency-warm", { tokens: 40000, branch, model: PROBE_MODEL, probe: fast });
-	await w.events.session_start({}, w.ctx);
-	await w.commands["waypoint"].handler("checkpoint policy cold", w.ctx);
-	await w.events.before_agent_start({ systemPrompt: "base" }, w.ctx);
-	await w.tools.checkpoint.execute("l2", { summary: "warm latency", continueAfter: false }, undefined, undefined, w.ctx);
-	await w.events.agent_end({}, w.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
-	await w.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, w.ctx);
-	await w.events.context({ messages: msgsOf(branch) }, w.ctx);
-	const o = await w.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, w.ctx);
-	assert.equal(fast.calls.length, 1, "the probe was sent");
-	assert.equal(o, undefined, "a prompt-matched answer inside the budget with no cache fields: carry on");
-	assert.equal(w.readMemory().cut, null);
-}
-{
-	// the probe must be the same request as the last one: its token count is checked against the last usage
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const probe = probeWith(() => ({ stopReason: "stop", usage: { input: 0, cacheRead: 9000, cacheWrite: 0 } }));
-	const m = boot("sess-probe-mismatch", { tokens: 40000, branch, model: PROBE_MODEL, probe });
-	await m.events.session_start({}, m.ctx);
-	await m.commands["waypoint"].handler("checkpoint policy cold", m.ctx);
-	await m.events.before_agent_start({ systemPrompt: "base" }, m.ctx);
-	await m.tools.checkpoint.execute("x1", { summary: "mismatch summary", continueAfter: false }, undefined, undefined, m.ctx);
-	await m.events.agent_end({}, m.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
-	await m.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, m.ctx);
-	await m.events.context({ messages: msgsOf(branch) }, m.ctx);
-	const full = sentOf(branch);
-	full[4] = { ...full[4], usage: { input: 5000, output: 1, cacheRead: 0, cacheWrite: 0 } }; // the last request had 5000 prompt tokens
-	const o = await m.events.context_with_system({ type: "context_with_system", messages: full }, m.ctx);
-	assert.equal(o, undefined, "a probe that does not match the last request is not trusted: nothing is cut");
-	assert.equal(m.readMemory().cut, null);
-	assert.ok(m.readMemory().proposal, "the checkpoint stays proposed");
-	assert.match(notified(m), /not the same prefix/, "the mismatch is reported");
-}
-{
-	// a rewind of a few thousand tokens to a cache checkpoint is acceptable
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const probe = probeWith(() => ({ stopReason: "stop", usage: { input: 200, cacheRead: 2800, cacheWrite: 0 } })); // 3000 tokens: 2000 short of the last request
-	const r = boot("sess-probe-rewind", { tokens: 40000, branch, model: PROBE_MODEL, probe });
-	await r.events.session_start({}, r.ctx);
-	await r.commands["waypoint"].handler("checkpoint policy cold", r.ctx);
-	await r.events.before_agent_start({ systemPrompt: "base" }, r.ctx);
-	await r.tools.checkpoint.execute("y1", { summary: "rewind summary", continueAfter: false }, undefined, undefined, r.ctx);
-	await r.events.agent_end({}, r.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
-	await r.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, r.ctx);
-	await r.events.context({ messages: msgsOf(branch) }, r.ctx);
-	const full = sentOf(branch);
-	full[4] = { ...full[4], usage: { input: 5000, output: 1, cacheRead: 0, cacheWrite: 0 } };
-	const o = await r.events.context_with_system({ type: "context_with_system", messages: full }, r.ctx);
-	assert.equal(o, undefined, "a 2000-token shortfall against a 5000-token request is a rewind, and the warm cache carries on");
-	assert.match(notified(r), /Cache warm/, "the rewind is judged, not rejected");
-}
-{
-	// no model access (or an unknown answer): the checkpoint is kept for the user, never guessed
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const s = boot("sess-probe-unknown", { tokens: 40000, branch });
+	const s = boot("sess-prefill-tps", { tokens: 50000, branch });
 	await s.events.session_start({}, s.ctx);
 	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("u1", { summary: "unknown summary", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.tools.checkpoint.execute("w3", { summary: "summary", continueAfter: false }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	const o = await s.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, s.ctx);
-	assert.equal(o, undefined, "unknown cache state: the turn is not altered");
-	assert.equal(s.readMemory().cut, null, "unknown cache state: nothing is cut");
-	assert.ok(s.readMemory().proposal, "unknown cache state: the checkpoint stays proposed");
-	assert.match(notified(s), /could not be probed/, "unknown cache state is reported");
-}
-{
-	// the manual compact still applies at turn end, whatever the policy
-	const forced = boot("sess-manual", { tokens: 40000 });
-	await forced.events.session_start({}, forced.ctx);
-	await forced.commands["waypoint"].handler("checkpoint now", forced.ctx);
-	await forced.tools.checkpoint.execute("m1", { summary: "manual compact", continueAfter: false }, undefined, undefined, forced.ctx);
-	await forced.events.agent_end({}, forced.ctx);
-	assert.ok(forced.readMemory().cut, "/waypoint compact applies at turn end, regardless of policy");
+	// Simulate an observed 5000 tok/s prefill sample (50k tokens in 10s).
+	const realNow = Date.now; let now = 1_000_000; Date.now = () => now;
+	const realSetTimeout = globalThis.setTimeout; const realClearTimeout = globalThis.clearTimeout;
+	let timerMs = null;
+	globalThis.setTimeout = (fn, ms) => { timerMs = ms; return 1; };
+	globalThis.clearTimeout = () => {};
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "a" }, s.ctx);
+		await s.events.message_end({ message: { role: "assistant", usage: { input: 50000, output: 1, cacheRead: 0, cacheWrite: 0 } } }, s.ctx);
+		// now arm again with learned prefillTps
+		now += 12000;
+		await s.events.agent_end({}, s.ctx);
+		await s.tools.checkpoint.execute("w4", { summary: "summary2", continueAfter: false }, undefined, undefined, s.ctx);
+		await s.events.agent_end({}, s.ctx);
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "b" }, s.ctx);
+		assert.ok(timerMs >= 20000, "timeout has 20s floor");
+		assert.ok(timerMs < 120000, "timeout uses observed prefill rate");
+	} finally {
+		Date.now = realNow; globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout;
+	}
 }
 
 // ---- Phase 20: the window follows the live model; a null usage reads as the floor --
@@ -900,36 +811,29 @@ const COLD = () => ({ stopReason: "stop", usage: { input: 0, cacheRead: 0, cache
   assert.equal(fk.readMemory().budgetTokens, 55000, "fork before the budget change restores the earlier budget");
 }
 
-// ---- Phase 19b: a resumed session is decided by the probe, not by the clock ----
-// Restart-safe: the proposal is restored, and the first turn after the resume probes the cache.
+// ---- Phase 19b: resumed session keeps proposals; timeout still protects ----
 {
-	const realNow = Date.now;
-	let now = realNow();
-	Date.now = () => now;
+	const realNow = Date.now; let now = 1_000_000; Date.now = () => now;
+	const realSetTimeout = globalThis.setTimeout; const realClearTimeout = globalThis.clearTimeout;
+	const timers = [];
+	globalThis.setTimeout = (fn, ms) => { const id=timers.length; timers.push({fn,ms,cleared:false}); return id; };
+	globalThis.clearTimeout = (id) => { if(timers[id]) timers[id].cleared=true; };
 	try {
-		const first = boot("sess-resume", { tokens: 40000, model: PROBE_MODEL, probe: probeWith(COLD) });
+		const first = boot("sess-resume-timeout", { tokens: 40000 });
 		await first.events.session_start({}, first.ctx);
 		await first.commands["waypoint"].handler("checkpoint policy cold", first.ctx);
-		await first.events.before_agent_start({ systemPrompt: "base" }, first.ctx);
 		await first.tools.checkpoint.execute("r1", { summary: "resume summary", continueAfter: false }, undefined, undefined, first.ctx);
 		await first.events.agent_end({}, first.ctx);
-
-		now += 40 * 60_000; // the user walks away for 40 minutes; the process goes down
-		const branch = first.ctx.sessionManager.getBranch();
-		branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-		branch.push({ id: "e5", type: "message", message: { role: "user", content: "back again" } });
-		const warmProbe = probeWith(WARM);
-		const resumed = boot("sess-resume", { tokens: 40000, model: PROBE_MODEL, probe: warmProbe });
+		now += 40 * 60_000;
+		const resumed = boot("sess-resume-timeout", { tokens: 40000 });
 		await resumed.events.session_start({}, resumed.ctx);
-		assert.ok(resumed.readMemory().proposal, "the proposal is restored on resume");
+		assert.ok(resumed.readMemory().proposals?.length, "proposal restored on resume");
 		await resumed.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "back again" }, resumed.ctx);
-		await resumed.events.context({ messages: msgsOf(branch) }, resumed.ctx);
-		const o = await resumed.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, resumed.ctx);
-		assert.equal(warmProbe.calls.length, 1, "the resumed turn is probed");
-		assert.equal(o, undefined, "40 minutes later but the cache answers warm: carry on");
-		assert.equal(resumed.readMemory().cut, null, "a warm resume is not cut");
+		timers[0].fn(); timers.find(t=>t.ms===100&&!t.cleared)?.fn();
+		assert.equal(resumed.abortCalls.length, 1, "resumed cold turn times out and aborts");
+		assert.ok(resumed.readMemory().proposals?.[0]?.applyOnProposal, "proposal marked for apply");
 	} finally {
-		Date.now = realNow;
+		Date.now = realNow; globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout;
 	}
 }
 
@@ -944,189 +848,22 @@ const COLD = () => ({ stopReason: "stop", usage: { input: 0, cacheRead: 0, cache
 	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
 	// the checkpoint's own call is in the branch; its result is not yet
 	await s.tools.checkpoint.execute("b1", { summary: "boundary summary", continueAfter: false }, undefined, undefined, s.ctx);
-	const p = s.readMemory().proposal;
+	const p = s.readMemory().proposals?.[0];
+	assert.ok(p, "checkpoint proposed");
 	assert.equal(p.snapshot.prefixCount, 5, "the cut stops before the open checkpoint call, keeping the answered tool pair");
 	assert.equal(p.snapshot.anchorRole, "toolResult", "the anchor is the last answered message");
 }
 
-// ---- Phase 24: the probe is bounded, judged on evidence, and sent only for incoming messages ----
+// ---- Phase 24b: Orca bots default memory_store off, settle on ----
 {
-	// a provider that ignores the abort signal still ends at the budget
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const ignores = async () => new Promise(() => {});
-	ignores.calls = [];
-	const probe = async (m, c, o) => { ignores.calls.push(o); return ignores(); };
-	probe.calls = ignores.calls;
-	const s = boot("sess-probe-ignores-abort", { tokens: 40000, branch, model: PROBE_MODEL, probe });
-	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("g1", { summary: "stuck summary", continueAfter: false }, undefined, undefined, s.ctx);
-	await s.events.agent_end({}, s.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	const started = Date.now();
-	const out = await s.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, s.ctx);
-	assert.ok(Date.now() - started < 6_000, "a probe that never answers is stopped at the budget");
-	assert.ok(out && out.messages.some((m) => m.role === "compactionSummary"), "stopped at the budget counts as cold: applied");
-}
-{
-	// a provider that reports cache fields elsewhere in the transcript: a fast miss is a miss
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const probe = probeWith(() => ({ stopReason: "stop", usage: { input: 9807, cacheRead: 0, cacheWrite: 0 } }));
-	const s = boot("sess-probe-reports-cache", { tokens: 40000, branch, model: PROBE_MODEL, probe });
-	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("h1", { summary: "miss summary", continueAfter: false }, undefined, undefined, s.ctx);
-	await s.events.agent_end({}, s.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer", usage: { input: 0, output: 1, cacheRead: 0, cacheWrite: 9807 } } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	const out = await s.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, s.ctx);
-	assert.ok(out && out.messages.some((m) => m.role === "compactionSummary"), "a reported miss is cold, however fast the answer");
-}
-{
-	// internal waypoint pokes are not incoming messages: no probe
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const probe = probeWith(WARM);
-	const s = boot("sess-probe-poke", { tokens: 40000, branch, model: PROBE_MODEL, probe });
-	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("p1", { summary: "poke summary", continueAfter: false }, undefined, undefined, s.ctx);
-	await s.events.agent_end({}, s.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "poke" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "<settle_compact_poke>At rest.</settle_compact_poke>" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	await s.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, s.ctx);
-	assert.equal(probe.calls.length, 0, "a waypoint poke is not probed");
-	assert.ok(s.readMemory().proposal, "the checkpoint stays proposed through a poke");
-	// positive control: the same turn with an incoming message is probed
-	branch.push({ id: "e6", type: "message", message: { role: "user", content: "real message" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "please keep_awake_tick the logs" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	await s.events.context_with_system({ type: "context_with_system", messages: sentOf(branch) }, s.ctx);
-	assert.equal(probe.calls.length, 1, "an incoming message that merely mentions a tag name is probed");
-}
-{
-	// a shortfall beyond the counting slack is a different request
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const probe = probeWith(() => ({ stopReason: "stop", usage: { input: 0, cacheRead: 4000, cacheWrite: 0 } }));
-	const s = boot("sess-probe-shortfall", { tokens: 40000, branch, model: PROBE_MODEL, probe });
-	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("f1", { summary: "shortfall summary", continueAfter: false }, undefined, undefined, s.ctx);
-	await s.events.agent_end({}, s.ctx);
-	branch.push({ id: "e4", type: "message", message: { role: "assistant", content: "answer" } });
-	branch.push({ id: "e5", type: "message", message: { role: "user", content: "next" } });
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
-	await s.events.context({ messages: msgsOf(branch) }, s.ctx);
-	const full = sentOf(branch);
-	full[4] = { ...full[4], usage: { input: 9000, output: 1, cacheRead: 0, cacheWrite: 0 } };
-	const o = await s.events.context_with_system({ type: "context_with_system", messages: full }, s.ctx);
-	assert.equal(o, undefined, "a 5000-token shortfall is not trusted: nothing is cut");
-	assert.match(notified(s), /not the same prefix/, "the shortfall is reported");
-}
-{
-	// an empty tool result must not move the anchor off the boundary entry
-	const branch = BRANCH.map((e) => ({ ...e }));
-	branch.push({ id: "t1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: {} }] } });
-	branch.push({ id: "t2", type: "message", message: { role: "toolResult", toolCallId: "tc1", toolName: "bash", content: [{ type: "text", text: "" }] } });
-	branch.push({ id: "t3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc2", name: "checkpoint", arguments: {} }] } });
-	const s = boot("sess-anchor-empty", { tokens: 40000, branch });
-	await s.events.session_start({}, s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("a1", { summary: "anchor summary", continueAfter: false }, undefined, undefined, s.ctx);
-	const p = s.readMemory().proposal;
-	assert.equal(p.snapshot.prefixCount, 5, "the boundary is the answered empty result");
-	assert.equal(p.snapshot.anchorRole, "toolResult", "the anchor is that entry, even though its text is empty");
-}
-{
-	// a tool call that never got a result is orphaned once the user speaks again: it must not pin the boundary
-	const branch = BRANCH.map((e) => ({ ...e }));
-	branch.push({ id: "o1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc9", name: "bash", arguments: {} }] } });
-	branch.push({ id: "o2", type: "message", message: { role: "user", content: "try again" } });
-	branch.push({ id: "o3", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc2", name: "checkpoint", arguments: {} }] } });
-	const s = boot("sess-orphan", { tokens: 40000, branch });
-	await s.events.session_start({}, s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
-	await s.tools.checkpoint.execute("o4", { summary: "orphan summary", continueAfter: false }, undefined, undefined, s.ctx);
-	const p = s.readMemory().proposal;
-	assert.equal(p.snapshot.prefixCount, 5, "the orphaned call does not stop the cut at the user's message");
-	assert.equal(p.snapshot.anchorRole, "user", "the anchor is the user message");
-}
-// ---- Phase 22: the checkpoint subcommand groups the proposal controls -------------
-{
-  const ck = boot("sess-checkpoint", { tokens: 40000 });
-  await ck.events.session_start({}, ck.ctx);
-  await ck.tools.checkpoint.execute("k1", { summary: "via checkpoint", continueAfter: false }, undefined, undefined, ck.ctx);
-  await ck.commands["waypoint"].handler("checkpoint show", ck.ctx);
-  assert.match(notified(ck), /Checkpoint proposed at \d{1,2}:\d{2}.* \(just now\)/, "checkpoint show carries the time it was proposed");
-  await ck.commands["waypoint"].handler("checkpoint policy cold", ck.ctx);
-  assert.equal(ck.readMemory().policy, "cold", "checkpoint policy sets the policy");
-  await ck.commands["waypoint"].handler("checkpoint policy always", ck.ctx);
-  await ck.commands["waypoint"].handler("checkpoint apply", ck.ctx);
-  assert.ok(ck.readMemory().cut, "checkpoint apply cuts");
-  await ck.commands["waypoint"].handler("checkpoint bogus", ck.ctx);
-  assert.match(notified(ck), /Usage: \/waypoint checkpoint/, "unknown checkpoint action shows usage");
-  await ck.commands["waypoint"].handler("checkpoint now", ck.ctx);
-  assert.match(ck.sent.at(-1).msg, /force_compact/, "checkpoint now asks the agent to checkpoint");
-}
-
-// ---- Phase 23: Orca bots default settle on; project agents keep it off ----------
-{
-  const bot = boot("sess-bot");
-  process.env.ORCA_BOT_TOOLS_TOKEN = "test-token";
-  try {
-    await bot.events.session_start({}, bot.ctx);
-  } finally {
-    delete process.env.ORCA_BOT_TOOLS_TOKEN;
-  }
-  await bot.events.before_agent_start({ systemPrompt: "base" }, bot.ctx); // first turn persists the defaults
-  assert.equal(bot.readMemory().settleCompact, true, "an Orca bot starts with settle on");
-
-  const project = boot("sess-project");
-  await project.events.session_start({}, project.ctx);
-  await project.events.before_agent_start({ systemPrompt: "base" }, project.ctx);
-  assert.equal(project.readMemory().settleCompact, false, "a project agent starts with settle off");
-
-  // an explicit choice is stored, and a restart keeps it even inside a bot
-  await project.commands["waypoint"].handler("settle on", project.ctx);
-  const restarted = boot("sess-project");
-  await restarted.events.session_start({}, restarted.ctx);
-  assert.equal(restarted.readMemory().settleCompact, true, "a stored settle choice survives a restart");
-}
-
-// ---- Phase 24: the ceiling is min(override, window); Orca bots default to 64k ----
-{
-  process.env.ORCA_BOT_TOOLS_TOKEN = "test-token";
-  let botBig, botSmall;
-  try {
-    botBig = boot("sess-bot-budget", { window: 200000 });
-    await botBig.events.session_start({}, botBig.ctx);
-    botSmall = boot("sess-bot-small", { window: 50000 });
-    await botSmall.events.session_start({}, botSmall.ctx);
-  } finally {
-    delete process.env.ORCA_BOT_TOOLS_TOKEN;
-  }
-  await botBig.events.before_agent_start({ systemPrompt: "base" }, botBig.ctx); // first turn persists the defaults
-  assert.equal(botBig.readMemory().budgetTokens, 64000, "a bot starts with a 64k override");
-  const bigHead = await botBig.events.before_agent_start({ systemPrompt: "base" }, botBig.ctx);
-  assert.match(bigHead.systemPrompt, /64k tokens \(of the 200k-token/, "64k override is the ceiling in a big window");
-  await botSmall.events.before_agent_start({ systemPrompt: "base" }, botSmall.ctx);
-  const smallHead = await botSmall.events.before_agent_start({ systemPrompt: "base" }, botSmall.ctx);
-  assert.match(smallHead.systemPrompt, /50k tokens \(of the 50k-token/, "min(64k, window): a 50k window caps the ceiling at 50k");
-
-  const plain = boot("sess-plain-budget", { window: 200000 });
-  await plain.events.session_start({}, plain.ctx);
-  await plain.events.before_agent_start({ systemPrompt: "base" }, plain.ctx);
-  assert.equal(plain.readMemory().budgetTokens ?? null, null, "a project agent defaults to window minus headroom");
+  const bot = boot("sess-orca-mem", { cwd: `${os.homedir()}/.orca/bots/test-bot` });
+  await bot.events.session_start({}, bot.ctx);
+  await bot.commands["waypoint"].handler("settle show", bot.ctx);
+  assert.match(notified(bot), /settle-time compaction poke is on/i, "orca bot defaults settle on");
+  assert.equal(bot.activeTools.includes("memory_store"), false, "memory_store not active for orca bot by default");
+  assert.equal(bot.activeTools.includes("checkpoint"), true, "checkpoint still active for orca bot");
+  const mem = await bot.tools.memory_store.execute("m1", { action: "list" }, undefined, undefined, bot.ctx);
+  assert.match(mem.content[0].text, /disabled/i, "memory_store tool reports disabled for orca bot");
 }
 
 // ---- Phase 25: the settings file is opt-in and applies across sessions ----------

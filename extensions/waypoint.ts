@@ -82,7 +82,9 @@ function renderProtocolBlock(ctx: ExtensionContext, persisted: PersistedSessionS
   return (
     `\n\n## Waypoint & Context Protocol\n` +
     `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (of the ${Math.round(window / 1000)}k-token model window). [Context: ...] tool tags, the footer and <waypoint_budget> alerts are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
-    `- Persistent Working Memory: use \`memory_store\` or \`checkpoint.memoryUpserts\` for durable facts that survive compaction (current count: see /waypoint status).\n` +
+    (persisted.memoryStore
+      ? `- Persistent Working Memory: use \`memory_store\` or \`checkpoint.memoryUpserts\` for durable facts that survive compaction (current count: see /waypoint status).\n`
+      : `- Persistent Working Memory: waypoint KV is disabled in this session; use your normal memory system. \`checkpoint.memoryUpserts\` are ignored unless waypoint memory is enabled.\n`) +
     `- Session goal: if one is set, it is re-baked into every waypoint checkpoint. Manage it with \`/waypoint goal\` (opt-in; off by default).\n` +
     `- When calling \`checkpoint\`, the user decides when your checkpoint applies, and until then your full window stays. Once applied, your \`summary\` plus the session goal and working memory ride the head of future requests. Your \`summary\` must contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
     (persisted.keepAwakeMinutes > 0 || persisted.idleCompactMinutes > 0
@@ -117,10 +119,11 @@ interface PersistedSessionState {
   goalSeedRequested: boolean; // true only after an explicit goal opt-in; gates lazy seeding
   pinnedContext: PinnedContext | null; // null = no goal; seeded only when goalSeedRequested
   kv: Record<string, MemoryEntry>;
+  memoryStore: boolean; // false for Orca bots by default (they have their own memory system)
   // Durable across restarts so a restart cannot escape the grace lock or lose a
   // queued checkpoint. Ephemeral execution flags (isBusy/isCompacting) are NOT here.
   pendingCompaction: PendingCompaction | null;
-  proposal: Proposal | null; // a checkpoint the model proposed; applies only when the user (or policy) says so
+  proposals: Proposal[]; // checkpoints proposed by the agent; applied only when user/policy decides
   policy: "ask" | "cold" | "always"; // cold (default): probe the cache before the next turn, apply if cold; ask: user decides; always: apply at turn end
   cut: CutCheckpoint | null;
   overBudgetTurns: number;
@@ -171,7 +174,11 @@ interface RuntimeState {
   isCompacting: boolean;
   forceApplyNext: boolean; // set by /waypoint checkpoint now: the next proposal applies at turn end
   awaitingFloorMeasurement: boolean; // measure the floor on the next request after a compaction
-  probeNextRequest: boolean; // this run's first request probes the cache before it is sent (never persisted)
+  requestWatchTimer: ReturnType<typeof setTimeout> | null;
+  requestWatchArmed: boolean;
+  cacheTimeoutReplay: { prompt?: string; messageType?: string } | null;
+  prefillTps: number | null;
+  requestStartedAt: number | null;
   contextBody: any[] | null; // the transcript as the `context` hook received it, before any elision (never persisted)
   lastActiveAt: number; // idle clock: reset at every session start, never persisted
   latestCtx: ExtensionContext | null;
@@ -224,8 +231,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       goalSeedRequested: false,
       pinnedContext: null,
       kv: {},
+      memoryStore: true,
       pendingCompaction: null,
-      proposal: null,
+      proposals: [],
       policy: "cold",
       cut: null,
       overBudgetTurns: 0,
@@ -238,7 +246,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     isCompacting: false,
     forceApplyNext: false,
     awaitingFloorMeasurement: false,
-    probeNextRequest: false,
+    requestWatchTimer: null,
+    requestWatchArmed: false,
+    cacheTimeoutReplay: null,
+    prefillTps: null,
+    requestStartedAt: null,
     contextBody: null,
     lastActiveAt: Date.now(),
     latestCtx: null,
@@ -305,22 +317,30 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                   typeof rawPc.nextObjective === "string" ? rawPc.nextObjective : undefined,
               }
             : null;
-        const rawProp = raw.proposal;
-        const proposal: Proposal | null =
+        const parseProposal = (rawProp: any): Proposal | null =>
           rawProp && typeof rawProp.summary === "string" && rawProp.summary.trim()
             ? {
                 summary: rawProp.summary,
                 keepFirstTurns: Number(rawProp.keepFirstTurns ?? 1) || 1,
                 continueAfter: Boolean(rawProp.continueAfter),
                 nextObjective: typeof rawProp.nextObjective === "string" ? rawProp.nextObjective : undefined,
-                snapshot: rawProp.snapshot ?? undefined,
-                proposedAt: String(rawProp.proposedAt || ""),
+                snapshot:
+                  rawProp.snapshot && typeof rawProp.snapshot === "object" && Number.isFinite(Number(rawProp.snapshot.prefixCount))
+                    ? {
+                        prefixCount: Math.max(0, Math.floor(Number(rawProp.snapshot.prefixCount))),
+                        anchorRole: typeof rawProp.snapshot.anchorRole === "string" ? rawProp.snapshot.anchorRole : "",
+                        anchorSample: typeof rawProp.snapshot.anchorSample === "string" ? rawProp.snapshot.anchorSample : "",
+                      }
+                    : undefined,
+                proposedAt: String(rawProp.proposedAt || new Date().toISOString()),
                 tokensAtProposal: Number(rawProp.tokensAtProposal) || 0,
                 floorAtProposal: Number(rawProp.floorAtProposal) || 0,
                 applyOnProposal: Boolean(rawProp.applyOnProposal),
                 announced: Boolean(rawProp.announced),
               }
             : null;
+        const rawProposals = Array.isArray(raw.proposals) ? raw.proposals : raw.proposal ? [raw.proposal] : [];
+        const proposals = rawProposals.map(parseProposal).filter((p): p is Proposal => !!p);
         const policy = ["ask", "cold", "always"].includes(raw.policy) ? raw.policy : "cold";
         const rawCut = raw.cut;
         const cut: CutCheckpoint | null =
@@ -374,8 +394,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           goalSeedRequested: Boolean(raw.goalSeedRequested ?? false),
           pinnedContext,
           kv: raw.kv && typeof raw.kv === "object" ? raw.kv : {},
+          memoryStore: typeof raw.memoryStore === "boolean" ? raw.memoryStore : !isOrcaBot(ctx.cwd),
           pendingCompaction,
-          proposal,
+          proposals,
           policy,
           cut,
           overBudgetTurns: Math.max(0, Math.floor(Number(raw.overBudgetTurns) || 0)),
@@ -410,8 +431,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       goalSeedRequested: false,
       pinnedContext: null,
       kv: {},
+      memoryStore: !isOrcaBot(ctx.cwd),
       pendingCompaction: null,
-      proposal: null,
+      proposals: [],
       policy: "cold",
       cut: null,
       overBudgetTurns: 0,
@@ -513,7 +535,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const wanted = new Set<string>();
     if (state.persisted.enabled) {
       wanted.add("checkpoint");
-      wanted.add("memory_store");
+      if (state.persisted.memoryStore) wanted.add("memory_store");
       if (goalActive()) wanted.add("goal_set");
       if (wakeActive()) wanted.add("wake_defer");
     }
@@ -987,19 +1009,47 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return anchor ? { prefixCount, anchorRole: anchor.role, anchorSample: anchor.sample } : null;
   }
 
+  function proposalList(): Proposal[] {
+    return Array.isArray(state.persisted.proposals) ? state.persisted.proposals : [];
+  }
+  function latestProposal(): Proposal | null {
+    const ps = proposalList();
+    return ps.length ? ps[ps.length - 1] : null;
+  }
+  function clearProposals(): void {
+    state.persisted.proposals = [];
+  }
+  function rollupProposalSummary(ps: Proposal[]): string {
+    if (ps.length === 1) return ps[0].summary;
+    return ps
+      .map((p, i) => {
+        const head = `### Checkpoint ${i + 1}/${ps.length} (${clockAt(p.proposedAt)}, ${agoOf(p.proposedAt)})`;
+        const obj = p.nextObjective ? `\nNext objective: ${p.nextObjective}` : "";
+        return `${head}${obj}\n${p.summary.trim()}`;
+      })
+      .join("\n\n---\n\n");
+  }
+
   function decisionText(ctx: ExtensionContext, p: Proposal): string {
     const { tokens, floorTokens } = getBudgetMetrics(ctx);
     const k = (n: number) => `${Math.round(n / 1000)}k`;
+    const ps = proposalList();
+    const count = ps.length > 1 ? `${ps.length} checkpoints pending; latest ` : "";
     const when =
       state.persisted.policy === "cold"
-        ? "Before your next turn the cache is probed: cold, the checkpoint is applied; warm, the turn goes out uncompacted."
+        ? "Before your next turn the cache is probed: cold, pending checkpoints are rolled into one summary and applied; warm, the turn goes out uncompacted."
         : "Nothing is applied until you decide.";
-    return `Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${when} /waypoint checkpoint apply to compact now, checkpoint dismiss to drop it, or keep working uncompacted.`;
+    return `${count}Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${when} /waypoint checkpoint apply to compact now, checkpoint dismiss to drop pending checkpoints, or keep working uncompacted.`;
   }
 
-  function propose(ctx: ExtensionContext, job: PendingCompaction, applyOnProposal: boolean): void {
+  function propose(
+    ctx: ExtensionContext,
+    job: PendingCompaction,
+    applyOnProposal: boolean,
+    mode: "extend" | "supersede" = "supersede",
+  ): void {
     const { tokens, floorTokens } = getBudgetMetrics(ctx);
-    state.persisted.proposal = {
+    const p: Proposal = {
       ...job,
       snapshot: branchSnapshot(ctx) ?? undefined,
       proposedAt: new Date().toISOString(),
@@ -1008,25 +1058,34 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       applyOnProposal,
       announced: false,
     };
+    const existing = proposalList();
+    state.persisted.proposals = mode === "extend" ? [...existing, p] : [p];
     state.persisted.pendingCompaction = null;
     saveState(ctx);
     updateFooterStatus(ctx);
   }
 
-  /** Move the proposal into the queue. False if it is no longer safe to apply. */
+  /** Move pending proposals into the queue as one rolled-up compaction. */
   function applyProposal(ctx: ExtensionContext): boolean {
-    const p = state.persisted.proposal;
-    if (!p) return false;
+    const ps = proposalList();
+    if (!ps.length) return false;
     const cut = state.persisted.cut;
-    if (cut && p.snapshot && p.snapshot.prefixCount < cut.prefixCount) {
-      // Proposed before the checkpoint that is already applied: its summary covers less history.
-      state.persisted.proposal = null;
+    const latest = ps[ps.length - 1];
+    if (cut && latest.snapshot && latest.snapshot.prefixCount < cut.prefixCount) {
+      // Latest proposal predates the already-applied cut: it would lose history.
+      clearProposals();
       saveState(ctx);
       ctx.ui?.notify?.("Proposed checkpoint predates the one already applied, so it was dropped.", "warning");
       return false;
     }
-    const { proposedAt: _a, tokensAtProposal: _t, floorAtProposal: _f, applyOnProposal: _o, announced: _n, ...job } = p;
-    state.persisted.proposal = null;
+    const job: PendingCompaction = {
+      summary: rollupProposalSummary(ps),
+      keepFirstTurns: latest.keepFirstTurns,
+      continueAfter: latest.continueAfter,
+      ...(latest.nextObjective ? { nextObjective: latest.nextObjective } : {}),
+      ...(latest.snapshot ? { snapshot: latest.snapshot } : {}),
+    };
+    clearProposals();
     state.persisted.pendingCompaction = job;
     saveState(ctx);
     return true;
@@ -1089,131 +1148,80 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
   }
 
-  // --- Cache probe: is the prompt cache of the last request still there? ---
-  // Before a new user turn is sent, the transcript the last request used (everything before the
-  // last assistant message) is re-sent through pi's own conversion with a one-token output cap.
-  // Three guards keep it honest: the probe's token count must match the last request's own usage
-  // (so a probe that is not the same request is never trusted), a probe that is not answered within
-  // the budget counts as cold (so a cold prefix is never replayed to the end), and nothing else is
-  // reconstructed by hand.
-  type CacheProbe = { state: "warm" | "cold" | "unknown"; reason: string };
-
-  // A warm cache answers a one-token probe almost at once: only the tail is processed. A cold prefix
-  // is re-read first, so a probe still waiting after this long is cold, and it is stopped there.
-  const PROBE_BUDGET_MS = 3_000;
-  // The probe sends the full prefix, so it should match exactly. This slack only allows for the provider
-  // counting a few tokens differently; a larger shortfall means a different request.
-  const PROBE_REWIND_TOKENS = 4_000;
+  // --- Cache timing: detect cold cache by real request latency ---
+  const CACHE_TIMEOUT_MS = 20_000;
   const promptTokensOf = (u: any): number => (Number(u?.input) || 0) + (Number(u?.cacheRead) || 0) + (Number(u?.cacheWrite) || 0);
-
-  const STANDARD_ROLES = new Set(["system", "user", "assistant", "toolResult"]);
-  let llmConverter: ((messages: any[]) => any[]) | null | undefined; // undefined = not loaded yet
-  async function loadLlmConverter(): Promise<((messages: any[]) => any[]) | null> {
-    if (llmConverter !== undefined) return llmConverter;
-    try {
-      // Pi converts the transcript to provider messages after `context_with_system`; the probe must do the same.
-      const pc: any = await import("@earendil-works/pi-coding-agent");
-      llmConverter = typeof pc.convertToLlm === "function" ? pc.convertToLlm : null;
-    } catch {
-      llmConverter = null; // no pi runtime (e.g. tests): only plain transcripts can be probed
+  function cacheTimeoutMs(prefixTokens: number): number {
+    if (state.prefillTps && state.prefillTps > 0) {
+      // Expected prefill = tokens / tps. Allow 3x + 5s overhead, min 20s.
+      const expectedMs = (prefixTokens / state.prefillTps) * 1000;
+      return Math.max(CACHE_TIMEOUT_MS, Math.ceil(expectedMs * 3 + 5_000));
     }
-    return llmConverter;
+    return CACHE_TIMEOUT_MS;
+  }
+  function clearRequestWatch(): void {
+    if (state.requestWatchTimer) clearTimeout(state.requestWatchTimer);
+    state.requestWatchTimer = null;
+    state.requestWatchArmed = false;
+    state.requestStartedAt = null;
+  }
+  function notePrefillSample(promptTokens: number, durationMs: number): void {
+    if (!(promptTokens > 0) || !(durationMs > 250)) return;
+    const sample = promptTokens / (durationMs / 1000);
+    // Exponential smoothing; keep samples plausible.
+    if (sample < 100 || sample > 200_000) return;
+    state.prefillTps = state.prefillTps ? state.prefillTps * 0.7 + sample * 0.3 : sample;
+  }
+  function armRequestWatch(ctx: ExtensionContext, event: any): void {
+    clearRequestWatch();
+    if (!state.persisted.enabled || state.persisted.policy !== "cold" || !proposalList().length) return;
+    if ((event as any)?.messageType !== "user") return;
+    const prompt = typeof (event as any)?.prompt === "string" ? (event as any).prompt : "";
+    if (WAYPOINT_POKE.test(prompt)) return;
+    const { tokens } = getBudgetMetrics(ctx);
+    const timeoutMs = cacheTimeoutMs(tokens);
+    state.requestWatchArmed = true;
+    state.requestStartedAt = Date.now();
+    state.cacheTimeoutReplay = { prompt, messageType: (event as any)?.messageType };
+    state.requestWatchTimer = setTimeout(() => {
+      const replay = state.cacheTimeoutReplay;
+      const started = state.requestStartedAt;
+      clearRequestWatch();
+      state.cacheTimeoutReplay = null;
+      if (!state.persisted.enabled || !proposalList().length) return;
+      const n = proposalList().length;
+      ctx.ui?.notify?.(
+        `Cache looks cold (no response in ${Math.round(timeoutMs / 1000)}s). Aborting, applying ${n > 1 ? `${n} rolled-up checkpoints` : "checkpoint"}, and retrying.`,
+        "warning"
+      );
+      // Apply on the next outgoing request, then replay the user's prompt.
+      for (const x of proposalList()) x.applyOnProposal = true;
+      saveState(ctx);
+      (ctx as any).abort?.();
+      if (replay?.messageType === "user" && typeof replay.prompt === "string") {
+        // Retry as a fresh user turn after abort settles.
+        setTimeout(() => {
+          try {
+            pi.sendUserMessage(replay.prompt, { deliverAs: "steer" });
+          } catch {
+            // If agent is already gone, the user can resend manually.
+          }
+        }, 100);
+      }
+      if (started) notePrefillSample(tokens, Date.now() - started);
+    }, timeoutMs);
   }
 
-  async function probeCache(ctx: ExtensionContext, messages: any[]): Promise<CacheProbe> {
-    const registry: any = (ctx as any).modelRegistry;
-    const model: any = ctx.model;
-    if (!model || typeof registry?.streamSimple !== "function") {
-      return { state: "unknown", reason: "no model access" };
-    }
-    let end = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.role === "assistant") {
-        end = i;
-        break;
-      }
-    }
-    if (end <= 0) return { state: "unknown", reason: "no earlier request to match" };
-    // The last assistant message is the answer to the request whose prompt is the prefix before it.
-    const previousTokens = promptTokensOf(messages[end]?.usage);
-    const prefix = messages.slice(0, end);
-    const converter = await loadLlmConverter();
-    if (!converter && !prefix.every((m) => STANDARD_ROLES.has(m?.role))) {
-      return { state: "unknown", reason: "cannot convert the transcript" };
-    }
-    const llm = converter ? converter(prefix) : prefix;
-    const level = (pi as any).getThinkingLevel?.();
-    // Does this provider report cache fields at all? pi's parsers fill missing fields with 0, so
-    // only a non-zero cache figure in the transcript proves the provider reports them.
-    const reportsCache = messages.some(
-      (m) => m?.role === "assistant" && (Number(m.usage?.cacheRead) > 0 || Number(m.usage?.cacheWrite) > 0)
-    );
-
-    const controller = new AbortController();
-    const forward = () => controller.abort();
-    ctx.signal?.addEventListener?.("abort", forward);
-    let budgetTimer: any;
-    // The budget is enforced here, not by the abort alone: a provider that ignores the signal still ends at the budget.
-    const budget = new Promise<"budget">((resolve) => {
-      budgetTimer = setTimeout(() => {
-        controller.abort();
-        resolve("budget");
-      }, PROBE_BUDGET_MS);
-    });
-    const started = Date.now();
-    try {
-      const answer: Promise<any> = registry
-        .streamSimple(model, { messages: llm }, {
-          maxTokens: 1,
-          maxRetries: 0,
-          disableContinuation: true,
-          signal: controller.signal,
-          sessionId: (ctx as any).sessionManager?.getSessionId?.(),
-          ...(level && level !== "off" ? { reasoning: level } : {}),
-        })
-        .result();
-      const reply: any = await Promise.race([answer, budget]);
-      if (reply === "budget") return { state: "cold", reason: `no answer within ${PROBE_BUDGET_MS / 1000}s` };
-      if (reply?.stopReason === "error") return { state: "unknown", reason: "the probe request failed" };
-      if (reply?.stopReason === "aborted") return { state: "unknown", reason: "the probe was aborted" };
-      const u = reply?.usage ?? {};
-      const read = Number(u.cacheRead) || 0;
-      const write = Number(u.cacheWrite) || 0;
-      const promptTokens = promptTokensOf(u);
-      if (previousTokens > 0 && promptTokens > 0 && (promptTokens > previousTokens || previousTokens - promptTokens > PROBE_REWIND_TOKENS)) {
-        return {
-          state: "unknown",
-          reason: `the probe is ${promptTokens} prompt tokens but the last request was ${previousTokens}, so it is not the same prefix`,
-        };
-      }
-      if (reportsCache || read + write > 0) {
-        if (promptTokens <= 0) return { state: "unknown", reason: "the probe reported no prompt size" };
-        // Reported cache fields: a warm entry covers (nearly) the whole prefix. A reported miss is cold.
-        const warm = read >= 0.9 * promptTokens;
-        return { state: warm ? "warm" : "cold", reason: `${read} of ${promptTokens} prefix tokens cached, ${write} written` };
-      }
-      // No cache fields in this provider's answers: the answer inside the budget is the only evidence.
-      const seconds = ((Date.now() - started) / 1000).toFixed(1);
-      return { state: "warm", reason: `answered in ${seconds}s; this provider reports no cache fields, so speed is the evidence` };
-    } catch (err: any) {
-      return { state: "unknown", reason: String(err?.message ?? err) };
-    } finally {
-      clearTimeout(budgetTimer);
-      ctx.signal?.removeEventListener?.("abort", forward);
-    }
-  }
-
-  // Apply the proposed checkpoint to the request that is about to go out. The body is the
-  // transcript as the `context` hook received it, so the cut is recorded against the same
-  // boundary a later `context` hook will verify. Returns the messages to send, or undefined.
-  function cutForRequest(ctx: ExtensionContext, messages: any[]): { messages: any[] } | undefined {
+  // Apply pending checkpoints to the request about to go out. Pending checkpoints are rolled
+  // into one summary; the latest snapshot defines the cut boundary. Returns messages to send.
+  function cutForRequest(ctx: ExtensionContext, messages: any[]): { messages: any[]; rolledUp: number } | undefined {
     const body = state.contextBody;
     if (!Array.isArray(body)) {
       ctx.ui?.notify?.("waypoint: cannot apply the checkpoint before this turn (no transcript captured); it stays proposed.", "warning");
       return undefined;
     }
-    const p = state.persisted.proposal;
-    if (!p || !applyProposal(ctx)) return undefined;
+    const rolledUp = proposalList().length;
+    if (!rolledUp || !applyProposal(ctx)) return undefined;
     applyQueuedCut(ctx, state.persisted.pendingCompaction!, false);
     const cut = state.persisted.cut;
     if (!cut) return undefined;
@@ -1226,7 +1234,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was not applied and the history is sent in full.", "warning");
       return undefined;
     }
-    return { messages: [...head, checkpointMessage(cut), ...body.slice(cut.prefixCount)] };
+    return { messages: [...head, checkpointMessage(cut), ...body.slice(cut.prefixCount)], rolledUp };
   }
 
   // Execute queued checkpoint as soon as the agent turn settles
@@ -1328,7 +1336,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     name: "memory_store",
     label: "Working Memory Store",
     description:
-      "Manage persistent key-value notes (key, title, body) that survive across all compactions. Keep entries concise.",
+      "Manage persistent key-value notes (key, title, body) that survive across all compactions. Keep entries concise. Disabled by default for Orca bots.",
     parameters: {
       type: "object",
       properties: {
@@ -1347,6 +1355,12 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       if (!state.persisted.enabled) {
         return {
           content: [{ type: "text", text: "Waypoint is disabled for this session." }],
+          details: {},
+        };
+      }
+      if (!state.persisted.memoryStore) {
+        return {
+          content: [{ type: "text", text: "Waypoint memory_store is disabled for this session (Orca bots use their own memory system)." }],
           details: {},
         };
       }
@@ -1463,6 +1477,12 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           description:
             "When continueAfter is true, the exact immediate action you want to execute first in the fresh context.",
         },
+        mode: {
+          type: "string",
+          enum: ["supersede", "extend"],
+          description:
+            "supersede (default): replace pending checkpoints with this one. extend: keep prior pending checkpoints and add this one; when compaction applies, pending checkpoints are rolled into one summary and the latest snapshot defines the cut boundary.",
+        },
         memoryUpserts: {
           type: "array",
           items: {
@@ -1493,24 +1513,27 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       const memErrors: string[] = [];
-      if (params.memoryDeletes) {
-        for (const k of params.memoryDeletes) {
-          delete state.persisted.kv[k];
+      if (state.persisted.memoryStore) {
+        if (params.memoryDeletes) {
+          for (const k of params.memoryDeletes) delete state.persisted.kv[k];
         }
-      }
-      if (params.memoryUpserts) {
-        for (const item of params.memoryUpserts) {
-          try {
-            upsertMemoryEntry(item.key, item.title, item.body);
-          } catch (e) {
-            memErrors.push(e instanceof Error ? e.message : String(e));
+        if (params.memoryUpserts) {
+          for (const item of params.memoryUpserts) {
+            try {
+              upsertMemoryEntry(item.key, item.title, item.body);
+            } catch (e) {
+              memErrors.push(e instanceof Error ? e.message : String(e));
+            }
           }
         }
+        saveState(ctx);
+      } else if (params.memoryDeletes?.length || params.memoryUpserts?.length) {
+        memErrors.push("waypoint memory is disabled in this session; memoryUpserts/memoryDeletes ignored");
       }
-      saveState(ctx);
 
       const applyNow = state.forceApplyNext;
       state.forceApplyNext = false;
+      const mode = params.mode === "extend" ? "extend" : "supersede";
       propose(
         ctx,
         {
@@ -1522,13 +1545,16 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           nextObjective: params.nextObjective,
         },
         applyNow,
+        mode,
       );
 
       const errNote =
         memErrors.length > 0 ? ` (Memory warnings: ${memErrors.join("; ")})` : "";
+      const count = proposalList().length;
+      const countNote = count > 1 ? ` (${count} pending; rolled up when applied)` : "";
       const text = applyNow
-        ? `Checkpoint queued${errNote}. Do NOT call any more tools in this turn; conclude your response in 1 sentence so it applies at turn end.`
-        : `Checkpoint proposed${errNote}. It is NOT applied: your full context stays until the user approves it. Keep working normally and do not assume it has applied.`;
+        ? `Checkpoint queued${countNote}${errNote}. Do NOT call any more tools in this turn; conclude your response in 1 sentence so it applies at turn end.`
+        : `Checkpoint proposed${mode === "extend" ? " (extend)" : ""}${countNote}${errNote}. It is NOT applied: your full context stays until the user approves it. Keep working normally and do not assume it has applied.`;
 
       return {
         content: [
@@ -1681,9 +1707,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           keepFirstTurns: 1,
           continueAfter: false,
         };
-        if (state.persisted.proposal) {
-          // The agent's own checkpoint wins its summary; the deferral only makes it apply.
-          state.persisted.proposal.applyOnProposal = true;
+        if (proposalList().length) {
+          // Existing checkpoints win their summaries; deferral makes them apply.
+          for (const x of proposalList()) x.applyOnProposal = true;
         } else {
           propose(ctx, job, true);
           autoQueued = true;
@@ -1701,7 +1727,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                 ? "Wake deferral cleared — ticks resume on the next idle interval."
                 : autoQueued
                   ? `Prefix ${Math.round(tokens / 1000)}k is above the post-compact floor, so a shrink compaction was queued before the sleep (one planned bust, then a minimal prefix). Deferral set for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Conclude your response now — no further tool calls.`
-                  : `Wake ticks deferred for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Pass 0 to clear early.${state.persisted.pendingCompaction ? " Your checkpoint will apply first; the deferral holds after." : " Prefix is at the floor — evictions are cheap, any duration is safe."}`,
+                  : `Wake ticks deferred for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Pass 0 to clear early.${state.persisted.pendingCompaction || proposalList().length ? " Your checkpoint will apply first; the deferral holds after." : " Prefix is at the floor — evictions are cheap, any duration is safe."}`,
           },
         ],
         details: {
@@ -1821,9 +1847,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  goal reset         Discard the current goal and re-seed from the branch at the next compaction.",
       "  goal here          Pin the latest user message as the goal.",
       "  goal draft         Ask the agent to propose a new goal; you approve before it lands.",
-      "  checkpoint show    The proposed checkpoint: when it was made, and the cache numbers to decide on it.",
-      "  checkpoint apply   Apply the proposed checkpoint now.",
-      "  checkpoint dismiss Drop it; keep working uncompacted.",
+      "  checkpoint show    Pending checkpoint(s): when made, cache numbers, and rollup order.",
+      "  checkpoint apply   Apply pending checkpoint(s) now (multiple are rolled into one summary).",
+      "  checkpoint dismiss Drop pending checkpoint(s); keep working uncompacted.",
       "  checkpoint policy ask|cold|always|show",
       "                     cold (default): before your next turn, re-send the last request's prefix",
       "                     as a 1-token probe; apply the checkpoint only if the cache answers cold (a",
@@ -2008,6 +2034,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         state.persisted.settleCompact = isOrcaBot(ctx.cwd);
         state.persisted.settleNudgePending = false;
         state.persisted.settleCompacted = false;
+        state.persisted.memoryStore = !isOrcaBot(ctx.cwd);
         state.persisted.overBudgetTurns = 0;
         state.persisted.idleCompactWarned = false;
         state.persisted.wakeDeferredUntil = 0;
@@ -2017,7 +2044,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         ensureGlobalWatchdog();
         updateFooterStatus(ctx);
         ctx.ui.notify(
-          `Config reset to defaults: window minus ${HEADROOM_TOKENS / 1000}k ceiling (Orca bots 64k), ${DEFAULT_GRACE_TURNS} grace turns, settle poke on, ${DEFAULT_IDLE_COMPACT_MINUTES}m idle nudge, repeating cron off. Goal, KV notes and checkpoint state kept.`,
+          `Config reset to defaults: window minus ${HEADROOM_TOKENS / 1000}k ceiling (Orca bots 64k), ${DEFAULT_GRACE_TURNS} grace turns, settle poke on, ${DEFAULT_IDLE_COMPACT_MINUTES}m idle nudge, repeating cron off, memory store ${state.persisted.memoryStore ? "on" : "off"}. Goal, KV notes and checkpoint state kept.`,
           "info"
         );
         return;
@@ -2315,9 +2342,18 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       if (sub === "checkpoint:show") {
-        const p = state.persisted.proposal;
+        const ps = proposalList();
+        const p = latestProposal();
         if (p) {
-          ctx.ui.notify(decisionText(ctx, p), "info");
+          const lines = [decisionText(ctx, p)];
+          if (ps.length > 1) {
+            lines.push("", "Pending checkpoints:");
+            for (let i = 0; i < ps.length; i++) {
+              const x = ps[i];
+              lines.push(`  ${i + 1}. ${clockAt(x.proposedAt)} (${agoOf(x.proposedAt)})${x.nextObjective ? ` — ${x.nextObjective}` : ""}`);
+            }
+          }
+          ctx.ui.notify(lines.join("\n"), "info");
         } else if (state.persisted.cut?.createdAt) {
           const c = state.persisted.cut;
           ctx.ui.notify(`No checkpoint is proposed. Last applied at ${clockAt(c.createdAt)} (${agoOf(c.createdAt)}).`, "info");
@@ -2328,11 +2364,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       if (sub === "checkpoint:apply") {
-        if (!state.persisted.proposal) {
+        if (!proposalList().length) {
           ctx.ui.notify("No checkpoint is proposed.", "info");
           return;
         }
-        state.persisted.proposal.applyOnProposal = true;
+        for (const x of proposalList()) x.applyOnProposal = true;
         if (!applyProposal(ctx)) return;
         if (state.isBusy) {
           ctx.ui.notify("Checkpoint will apply at the end of the current turn.", "info");
@@ -2343,14 +2379,14 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       if (sub === "checkpoint:dismiss") {
-        if (!state.persisted.proposal) {
+        if (!proposalList().length) {
           ctx.ui.notify("No checkpoint is proposed.", "info");
           return;
         }
-        state.persisted.proposal = null;
+        clearProposals();
         saveState(ctx);
         updateFooterStatus(ctx);
-        ctx.ui.notify("Proposed checkpoint dropped. Working uncompacted.", "info");
+        ctx.ui.notify("Proposed checkpoint(s) dropped. Working uncompacted.", "info");
         return;
       }
 
@@ -2375,7 +2411,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           ctx.ui.notify("Waypoint is disabled for this session.", "warning");
           return;
         }
-        if (state.persisted.pendingCompaction || state.persisted.proposal || state.isCompacting) {
+        if (state.persisted.pendingCompaction || proposalList().length || state.isCompacting) {
           ctx.ui.notify(
             "A checkpoint is already queued or proposed — /waypoint checkpoint show to review it.",
             "info"
@@ -2384,7 +2420,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         }
         state.forceApplyNext = true;
         pi.sendUserMessage(
-          `<force_compact reason="user">The user ran /waypoint checkpoint now. Persist anything critical via memory_store, then call checkpoint now (continueAfter: true unless you are meant to pause) so context is cleanly checkpointed — the current pinned context will be re-baked verbatim.</force_compact>`,
+          `<force_compact reason="user">The user ran /waypoint checkpoint now. Persist anything critical${state.persisted.memoryStore ? " via memory_store" : ""}, then call checkpoint now (continueAfter: true unless you are meant to pause) so context is cleanly checkpointed — the current pinned context will be re-baked verbatim.</force_compact>`,
           { deliverAs: "steer" }
         );
         ctx.ui.notify(
@@ -2429,9 +2465,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         "Waypoint: a checkpoint checkpoint queued before the restart was restored and will run at the next turn end.",
         "info"
       );
-    } else if (state.persisted.proposal) {
+        } else if (proposalList().length) {
+      const n = proposalList().length;
       ctx.ui?.notify?.(
-        "Waypoint: a checkpoint proposed before the restart was restored and is waiting for your decision. /waypoint checkpoint show to review it.",
+        `Waypoint: ${n > 1 ? `${n} checkpoints` : "a checkpoint"} proposed before the restart were restored and are waiting for your decision. /waypoint checkpoint show to review it.`,
         "info"
       );
     }
@@ -2441,9 +2478,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.latestCtx = ctx;
     state.isBusy = true;
     state.persisted.idleCompactWarned = false;
-    // Under the cold policy, the next request is probed (see context_with_system) before it is sent.
-    const incoming = !WAYPOINT_POKE.test(String((event as any)?.prompt ?? ""));
-    state.probeNextRequest = incoming && Boolean(state.persisted.proposal) && state.persisted.policy === "cold";
+    armRequestWatch(ctx, event);
     state.lastActiveAt = Date.now();
     const prompt = (event as any)?.prompt;
     if (
@@ -2481,7 +2516,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         budgetAlert =
           `[CRITICAL CONTEXT ALERT — 100% BUDGET REACHED (${tokens}/${budgetCeiling} tokens) — GRACE TURN ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}]\n` +
           `You MUST wrap up your current thought and call \`checkpoint\` within ${remainingGrace} turn(s). ` +
-          `After turn ${state.persisted.graceTurns}, all tools except \`checkpoint\` and \`memory_store\` will be HARD-LOCKED.`;
+          `After turn ${state.persisted.graceTurns}, all tools except \`checkpoint\`${state.persisted.memoryStore ? " and \`memory_store\`" : ""} will be HARD-LOCKED.`;
       } else {
         budgetAlert =
           `[HARD CONTEXT LOCK ENGAGED — GRACE PERIOD EXPIRED (${state.persisted.overBudgetTurns}/${state.persisted.graceTurns} turns over 100%)]\n` +
@@ -2523,7 +2558,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     if (!state.persisted.enabled) return;
 
-    if ((state.persisted.pendingCompaction || state.persisted.proposal?.applyOnProposal) && event.toolName !== "memory_store") {
+    const memOk = event.toolName === "memory_store" && state.persisted.memoryStore;
+    if ((state.persisted.pendingCompaction || proposalList().some((p) => p.applyOnProposal)) && !memOk) {
       return {
         block: true,
         reason:
@@ -2536,7 +2572,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       budgetPercent >= 100 &&
       state.persisted.overBudgetTurns > state.persisted.graceTurns &&
       event.toolName !== "checkpoint" &&
-      event.toolName !== "memory_store"
+      !(event.toolName === "memory_store" && state.persisted.memoryStore)
     ) {
       return {
         block: true,
@@ -2609,29 +2645,21 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return { messages: [checkpoint, ...msgs] };
   });
 
-  // The first request of a turn, once the transcript is final (pi restores the prompt and tools
-  // here). Under the cold policy, a pending checkpoint is applied only if the cache has gone cold:
-  // the probe re-sends the prefix the last request used, and its answer decides.
+  // Apply pending checkpoints on outgoing request when explicitly requested/policy requires.
   pi.on("context_with_system", async (event: any, ctx: ExtensionContext) => {
-    if (!state.probeNextRequest) return;
-    state.probeNextRequest = false;
-    if (!state.persisted.enabled || !state.persisted.proposal) return;
+    if (!state.persisted.enabled || !proposalList().length) return;
+    const p = latestProposal();
+    if (!p) return;
+    const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
+    const shouldApply = p.applyOnProposal || hardLimit || state.persisted.policy === "always";
+    if (!shouldApply) return;
     const messages: any[] = Array.isArray(event?.messages) ? event.messages : [];
-    const probe = await probeCache(ctx, messages);
-    if (probe.state === "unknown") {
-      ctx.ui?.notify?.(
-        `Checkpoint kept for your decision: the cache could not be probed (${probe.reason}). /waypoint checkpoint apply compacts now.`,
-        "warning"
-      );
-      return;
-    }
-    if (probe.state === "warm") {
-      ctx.ui?.notify?.(`Cache warm (${probe.reason}): this turn carries on uncompacted.`, "info");
-      return;
-    }
     const out = cutForRequest(ctx, messages);
-    if (out) ctx.ui?.notify?.(`Cache cold (${probe.reason}): applied the checkpoint before this turn.`, "info");
-    return out;
+    if (out) {
+      const n = out.rolledUp;
+      ctx.ui?.notify?.(`Applied ${n > 1 ? `${n} rolled-up checkpoints` : "checkpoint"} before this turn.`, "info");
+      return { messages: out.messages };
+    }
   });
 
   // Execute queued checkpoint as soon as the agent turn settles
@@ -2639,16 +2667,19 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.latestCtx = ctx;
     state.isBusy = false;
     state.lastActiveAt = Date.now();
+    clearRequestWatch();
+    state.cacheTimeoutReplay = null;
     updateFooterStatus(ctx);
 
     if (!state.persisted.enabled) return;
-    const p = state.persisted.proposal;
+    const ps = proposalList();
+    const p = latestProposal();
     if (p) {
       const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
       if (p.applyOnProposal || hardLimit || state.persisted.policy === "always") {
         if (applyProposal(ctx)) executeScheduledCompaction(ctx);
       } else if (!p.announced) {
-        p.announced = true;
+        for (const x of ps) x.announced = true;
         saveState(ctx);
         ctx.ui?.notify?.(decisionText(ctx, p), "info");
       }
@@ -2657,10 +2688,24 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (state.persisted.pendingCompaction) executeScheduledCompaction(ctx);
   });
 
+  pi.on("message_end", async (event: any) => {
+    const msg = event?.message;
+    if (msg?.role !== "assistant") return;
+    if (state.requestWatchArmed) {
+      const started = state.requestStartedAt;
+      clearRequestWatch();
+      state.cacheTimeoutReplay = null;
+      const pt = promptTokensOf(msg?.usage);
+      if (started) notePrefillSample(pt, Date.now() - started);
+    }
+  });
+
   pi.on("agent_settled", async (event, ctx) => {
     state.latestCtx = ctx;
+    clearRequestWatch();
+    state.cacheTimeoutReplay = null;
     if (!state.persisted.enabled || !state.persisted.settleCompact) return;
-    if (event.aborted || state.isCompacting || state.persisted.pendingCompaction || state.persisted.proposal) return;
+    if (event.aborted || state.isCompacting || state.persisted.pendingCompaction || proposalList().length) return;
     if (state.persisted.settleCompacted || state.persisted.settleNudgePending) return;
     state.persisted.settleNudgePending = true;
     saveState(ctx);
