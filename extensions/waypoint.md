@@ -268,9 +268,9 @@ gantt
     - **Cache-clean by construction:** the system prompt only ever gets the static `## Waypoint & Context Protocol` block — byte-identical every turn and across compactions (pi's forced prompt is re-sent every request; any byte that differs costs the whole prompt). The one model-dependent byte is the numeric ceiling line (e.g. `100k tokens (50% of the 200k-token window)`, which also tells the agent that pi's own context bar uses the full window, not the budget), and it changes only on a model switch or `/waypoint budget` — both already rebuild the prompt. The volatile budget alert is delivered as a `<waypoint_budget level="notice|warning|critical">` custom message in the run's starting messages — it re-reads nothing before it, and appears only at ≥50%.
      - **Headroom Buffer:** Because hitting 100% of the *physical* model window would cause the LLM provider to reject the grace turns with `context_length_exceeded`, the extension defines your **Effective Budget Ceiling** as the model window minus a 10k headroom by default (`/waypoint budget <tokens|off>` overrides it). The 50/75/100% tiers below are fractions of that ceiling.
     - **Tiered escalation against Effective Budget:**
-      - **50%:** One-line telemetry notice appended to tool results.
-      - **75%:** `<waypoint_budget level="warning">` injected into the turn context + wrap-up warning in tool results.
-       - **100% (Turns 1–2):** Increments `overBudgetTurns` on each `before_agent_start` and injects an urgent `<waypoint_budget level="critical"> [CRITICAL CONTEXT ALERT — ... GRACE TURN X/2]` message plus escalation in every tool result.
+      - **50%:** `<waypoint_budget level="notice">` at turn start only; no tool-result tag.
+      - **75%:** `<waypoint_budget level="warning">` at turn start, plus one `[WARNING …]` tag on the first tool result that crosses 75% in the turn. The tag is not repeated on later tool results in that turn.
+       - **100% (Turns 1–2):** Increments `overBudgetTurns` on each `before_agent_start` and injects an urgent `<waypoint_budget level="critical"> [CRITICAL CONTEXT ALERT — ... GRACE TURN X/2]` message plus one `[CRITICAL …]` tag on the first tool result that reaches 100% in the turn.
        - **100% (Turn 3+):** Hard-blocks all tool calls in `tool_call` except `checkpoint` and `memory_store`.
 3. **Full-Wipe Compaction + Pinned Context + Continuation**
      - When the agent calls `checkpoint({ summary, keepFirstTurns, continueAfter, nextObjective, memoryUpserts })`:

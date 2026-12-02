@@ -176,6 +176,7 @@ interface RuntimeState {
   forceApplyNext: boolean; // set by /waypoint checkpoint now: the next proposal applies at turn end
   lastSentCutAt: string | null; // createdAt of the cut that elided the latest outgoing request (null: not elided)
   lastSentTailTokens: number; // estimated tokens of the post-cut messages in that request
+  tagTierThisTurn: number; // highest context tier (1 = 75%+, 2 = 100%) already tagged on a tool result this turn
   replayTimer: ReturnType<typeof setTimeout> | null;
   requestWatchTimer: ReturnType<typeof setTimeout> | null;
   requestWatchArmed: boolean;
@@ -252,6 +253,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     forceApplyNext: false,
     lastSentCutAt: null,
     lastSentTailTokens: 0,
+    tagTierThisTurn: 0,
     replayTimer: null,
     requestWatchTimer: null,
     requestWatchArmed: false,
@@ -1717,12 +1719,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const errNote =
         memErrors.length > 0 ? ` (Memory warnings: ${memErrors.join("; ")})` : "";
       const count = proposalList().length;
-      const countNote = count > 1 ? ` (${count} pending; rolled up when applied)` : "";
-      const standby =
-        "It is NOT applied yet: your full context stays. It applies automatically only if the cache goes cold before your next turn; later checkpoints stack on it unless you pass mode: \"supersede\". Pass applyNow: true to force compaction at the end of this turn.";
+      const pendingNote = count > 1 ? `, ${count} pending` : "";
       const text = applyNow
-        ? `Checkpoint queued${countNote}${errNote}. It WILL apply at the end of this turn. Do NOT call any more tools in this turn; conclude your response in 1 sentence.`
-        : `Checkpoint proposed${mode === "supersede" ? " (superseding earlier ones)" : ""}${countNote}${errNote}. ${standby} Keep working normally and do not assume it has applied.`;
+        ? `Checkpoint queued${pendingNote}; applies at turn end. No more tool calls; conclude in one sentence.${errNote}`
+        : `Checkpoint on standby${mode === "supersede" ? " (earlier pending dropped)" : ""}${pendingNote}. Full context kept; applies only if the cache goes cold or the user applies it. Keep working; don't assume it applied.${errNote}`;
 
       return {
         content: [
@@ -1892,10 +1892,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             type: "text",
             text:
               mins === 0
-                ? "Wake deferral cleared — ticks resume on the next idle interval."
+                ? "Deferral cleared; ticks resume on the next idle interval."
                 : autoQueued
-                  ? `Prefix ${Math.round(tokens / 1000)}k is above the post-compact floor, so a shrink compaction was queued before the sleep (one planned bust, then a minimal prefix). Deferral set for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Conclude your response now — no further tool calls.`
-                  : `Wake ticks deferred for ${mins}m (until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}). Pass 0 to clear early.${state.persisted.pendingCompaction || proposalList().length ? " Your checkpoint will apply first; the deferral holds after." : " Prefix is at the floor — evictions are cheap, any duration is safe."}`,
+                  ? `Checkpoint queued before sleep (prefix ${Math.round(tokens / 1000)}k; one planned cache miss, then a minimal prefix). Deferred ${mins}m until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}. Conclude now; no more tool calls.`
+                  : `Deferred ${mins}m until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}. Pass 0 to clear. ${state.persisted.pendingCompaction || proposalList().length ? "Pending checkpoint applies first; the deferral holds after." : "Prefix is at the floor; evictions are cheap, any duration is safe."}`,
           },
         ],
         details: {
@@ -2634,6 +2634,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   pi.on("before_agent_start", async (event, ctx) => {
     state.latestCtx = ctx;
+    state.tagTierThisTurn = 0;
     state.isBusy = true;
     state.persisted.idleCompactWarned = false;
     armRequestWatch(ctx, event);
@@ -2732,15 +2733,17 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
     if (!state.persisted.enabled || event.toolName === "checkpoint") return;
 
-    const { budgetPercent, tokens, budgetCeiling } = getBudgetMetrics(ctx);
-    if (budgetPercent < 50) return;
+    // Tag only when the tier rises within this turn (75%, then 100%). Below 75% the turn-start
+    // notice is enough; a tier already tagged this turn is not repeated on every tool result.
+    const { budgetPercent } = getBudgetMetrics(ctx);
+    const tier = budgetPercent >= 100 ? 2 : budgetPercent >= 75 ? 1 : 0;
+    if (tier === 0 || tier <= state.tagTierThisTurn) return;
+    state.tagTierThisTurn = tier;
 
-    let tag = `[Context: ${budgetPercent}% (${Math.round(tokens / 1000)}k/${Math.round(budgetCeiling / 1000)}k)]`;
-    if (budgetPercent >= 100) {
-      tag = `[CRITICAL 100% CONTEXT (${budgetPercent}%) — Grace Turn ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}: CALL checkpoint NOW]`;
-    } else if (budgetPercent >= 75) {
-      tag = `[WARNING 75%+ CONTEXT (${budgetPercent}%) — Prepare to call checkpoint at next checkpoint]`;
-    }
+    const tag =
+      tier === 2
+        ? `[CRITICAL 100% context: grace ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}. Call checkpoint now.]`
+        : `[WARNING ${budgetPercent}% context: checkpoint soon.]`;
 
     const existing = Array.isArray(event.content) ? event.content : [];
     return {

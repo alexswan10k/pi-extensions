@@ -371,7 +371,7 @@ assert.ok(s11.readMemory().wakeDeferredUntil > Date.now() + 29 * 60_000, "deferr
 const d1res = await s11.tools.wake_defer.execute("d1b", { minutes: 30 }, undefined, undefined, s11.ctx);
 assert.equal(d1res.details.autoCompaction, undefined, "prefix at the floor => no auto-compaction");
 assert.equal(s11.readMemory().pendingCompaction, null, "at-floor deferral queues nothing");
-assert.match(d1res.content[0].text, /deferred for 30m/, "deferral reports the requested minutes");
+assert.match(d1res.content[0].text, /Deferred 30m/, "deferral reports the requested minutes");
 await s11.commands["waypoint"].handler("status", s11.ctx);
 assert.match(notified(s11), /deferred 30m/, "status reports the deferral");
 await s11.tools.wake_defer.execute("d2", { minutes: 0 }, undefined, undefined, s11.ctx);
@@ -691,7 +691,7 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
   assert.equal(st.readMemory().cut, null, "a standby does not apply at turn end");
   await st.tools.checkpoint.execute("s4", { summary: "done with phase", continueAfter: false }, undefined, undefined, st.ctx);
   const forced = await st.tools.checkpoint.execute("s5", { summary: "final", continueAfter: false, applyNow: true }, undefined, undefined, st.ctx);
-  assert.match(forced.content[0].text, /WILL apply at the end of this turn/, "applyNow tells the agent it applies");
+  assert.match(forced.content[0].text, /applies at turn end/, "applyNow tells the agent it applies");
   const blocked = await st.events.tool_call({ toolName: "read" }, st.ctx);
   assert.ok(blocked?.block, "applyNow blocks further tool calls this turn");
   await st.events.agent_end({}, st.ctx);
