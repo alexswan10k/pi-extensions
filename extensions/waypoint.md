@@ -1,3 +1,262 @@
+# Waypoint
+
+Waypoint keeps long pi sessions inside a token budget without losing the thread. The agent writes its own checkpoints: a summary, plus durable KV notes and an optional session goal. When a checkpoint applies, every later request carries `[system + tools] + checkpoint + messages since the cut` instead of the whole history. The transcript file and the TUI are never rewritten; only the model's window shrinks.
+
+The design is built around prompt caching, especially on local models, where a cold re-read of a large prefix costs minutes. A checkpoint is cheap to *take* and only applied when applying it saves work.
+
+## Checkpoints at a glance
+
+| What happens | Result |
+| --- | --- |
+| Agent calls `checkpoint(...)` | **Standby.** Nothing is cut; the full window stays and stays cached. |
+| Agent calls `checkpoint` again | **Stacks** on the pending ones (`mode: "extend"`, the default). Each summary only covers what happened since the previous checkpoint. |
+| Agent passes `mode: "supersede"` | Drops the pending stack; this checkpoint alone must cover everything. |
+| Agent passes `applyNow: true` | **Forced.** The agent is done with a phase: the stack applies at the end of this turn, and further tool calls this turn are blocked. |
+| Next turn's first token is late (cache cold) | The stack applies, the request is aborted, and the same message is resent on the small prefix. |
+| Two grace turns over budget | The stack applies before the next request goes out. With no standby, only `checkpoint` and `memory_store` are allowed. |
+| `wake_defer` with a large prefix | A shrink checkpoint applies before the sleep. |
+
+There is no policy setting. The user never has to approve anything; `/waypoint checkpoint apply|dismiss|show|now` exist as optional overrides.
+
+When a stack applies, its summaries are rolled into one `<compaction_summary>`, oldest first, and the cut lands where the **latest** checkpoint was taken, so nothing said after it is lost.
+
+## Scenarios
+
+Each chart shows the requests sent to the model. One row is one request; the bars are the parts of that prompt, from token 0 on the left to the prompt size, in thousands of tokens. The bar style shows what each part costs:
+
+| Bar style | Meaning |
+| --- | --- |
+| grey (Mermaid *done*) | Read from the prefix cache. Cheap. |
+| plain (Mermaid default) | New this request: the turn being computed. |
+| red (Mermaid *crit*) | Re-read cold from scratch, or wasted work. Expensive. |
+| highlighted (Mermaid *active*) | The checkpoint summary, the first time it is sent. |
+
+Token sizes are illustrative: system prompt and tools 14k, checkpoints 4–7k.
+
+### 1. Standby checkpoint, cache stays warm
+
+The agent takes checkpoint A at the end of turn 3. The next message gets a fast first token, so the cache is warm: nothing is cut, the history stays cached, and turn 4 computes only its own 8k.
+
+```mermaid
+---
+displayMode: compact
+config:
+  gantt:
+    leftPadding: 140
+    barHeight: 22
+    barGap: 6
+    fontSize: 12
+    sectionFontSize: 12
+---
+gantt
+  dateFormat X
+  axisFormat %s
+  tickInterval 10second
+  todayMarker off
+  section T1
+    system + tools :done, 0, 14
+    turn 1 : 14, 24
+  section T2
+    system + tools :done, 0, 14
+    history :done, 14, 24
+    turn 2 : 24, 38
+  section T3 · ckpt A
+    system + tools :done, 0, 14
+    history :done, 14, 38
+    turn 3 → ckpt A : 38, 52
+  section T4 · warm
+    system + tools :done, 0, 14
+    history, A on standby :done, 14, 52
+    turn 4 : 52, 60
+```
+
+### 2. Cache goes cold: compact and retry
+
+Twenty minutes pass and the cache is evicted. The next request starts re-reading 56k cold. The first token misses the TTFT budget (3× the smoothed warm TTFT, clamped to 10–60s), so waypoint applies A, aborts, waits for pi to go idle, and resends the same message. The retry re-reads 23k instead of 56k; the aborted partial read is the only waste.
+
+```mermaid
+---
+displayMode: compact
+config:
+  gantt:
+    leftPadding: 140
+    barHeight: 22
+    barGap: 6
+    fontSize: 12
+    sectionFontSize: 12
+---
+gantt
+  dateFormat X
+  axisFormat %s
+  tickInterval 10second
+  todayMarker off
+  section T3 · ckpt A
+    system + tools :done, 0, 14
+    history :done, 14, 38
+    turn 3 → ckpt A : 38, 52
+  section T4 · cold
+    system + tools :crit, 0, 14
+    history, aborted at budget :crit, 14, 34
+  section T4 · retry
+    system + tools :crit, 0, 14
+    ckpt A :active, 14, 19
+    msg : 19, 23
+  section T5
+    system + tools :done, 0, 14
+    ckpt A :done, 14, 19
+    tail :done, 19, 23
+    turn 5 : 23, 33
+```
+
+### 3. Stacked standbys roll up
+
+A is taken at turn 2 and B at turn 4. B extends A, so B only summarises turns 3–4. When the cache goes cold at turn 5, both are rolled into one summary and the cut lands at B. The last row shows the same retry had B superseded A: one summary that has to cover everything.
+
+```mermaid
+---
+displayMode: compact
+config:
+  gantt:
+    leftPadding: 140
+    barHeight: 22
+    barGap: 6
+    fontSize: 12
+    sectionFontSize: 12
+---
+gantt
+  dateFormat X
+  axisFormat %s
+  tickInterval 10second
+  todayMarker off
+  section T2 · ckpt A
+    system + tools :done, 0, 14
+    history :done, 14, 24
+    turn 2 → A : 24, 38
+  section T4 · ckpt B
+    system + tools :done, 0, 14
+    history :done, 14, 52
+    turn 4 → B : 52, 66
+  section T5 · extend
+    system + tools :crit, 0, 14
+    A :active, 14, 18
+    B :active, 18, 22
+    msg : 22, 26
+  section T5 · supersede
+    system + tools :crit, 0, 14
+    B, all :active, 14, 21
+    msg : 21, 25
+```
+
+### 4. The agent forces it with `applyNow`
+
+The agent finishes a phase and calls `checkpoint({ ..., applyNow: true })`. The cut applies at turn end. The next request is one planned miss: system prompt and tools stay cached, and only the checkpoint and the new message are computed. There is no abort and no TTFT wait.
+
+```mermaid
+---
+displayMode: compact
+config:
+  gantt:
+    leftPadding: 140
+    barHeight: 22
+    barGap: 6
+    fontSize: 12
+    sectionFontSize: 12
+---
+gantt
+  dateFormat X
+  axisFormat %s
+  tickInterval 10second
+  todayMarker off
+  section T3 · done
+    system + tools :done, 0, 14
+    history :done, 14, 38
+    turn 3 → applyNow : 38, 52
+  section T4 · new phase
+    system + tools :done, 0, 14
+    ckpt :active, 14, 19
+    msg : 19, 24
+  section T5
+    system + tools :done, 0, 14
+    ckpt :done, 14, 19
+    tail :done, 19, 24
+    turn 5 : 24, 34
+```
+
+### 5. Going to sleep on a small prefix
+
+The agent calls `wake_defer` for 300 minutes on a 70k prefix. That is over the reclaim gate (25k, or 5k above the measured post-compact floor if that is larger), so a shrink checkpoint applies first. The cache is evicted during the sleep either way; what changes is how much the wake-up re-reads: 19k instead of 70k.
+
+```mermaid
+---
+displayMode: compact
+config:
+  gantt:
+    leftPadding: 140
+    barHeight: 22
+    barGap: 6
+    fontSize: 12
+    sectionFontSize: 12
+---
+gantt
+  dateFormat X
+  axisFormat %s
+  tickInterval 10second
+  todayMarker off
+  section T6 · defer
+    system + tools :done, 0, 14
+    history :done, 14, 62
+    turn 6 → shrink : 62, 70
+  section wake, no shrink
+    system + tools :crit, 0, 14
+    history re-read cold :crit, 14, 70
+  section wake, shrunk
+    system + tools :crit, 0, 14
+    ckpt :crit, 14, 19
+    wake : 19, 22
+```
+
+### 6. Over budget: grace turns, then the lock
+
+The budget ceiling is the model window minus 10k of headroom (100k here; Orca bots use 64k; `/waypoint budget` overrides it). Each turn that starts over the ceiling uses a grace turn and carries a critical alert. After two, the lock engages: the standby left at turn 9 applies before the next request goes out, so the provider never sees an overflowing prompt.
+
+```mermaid
+---
+displayMode: compact
+config:
+  gantt:
+    leftPadding: 140
+    barHeight: 22
+    barGap: 6
+    fontSize: 12
+    sectionFontSize: 12
+---
+gantt
+  dateFormat X
+  axisFormat %s
+  tickInterval 10second
+  todayMarker off
+  section budget
+    ceiling :milestone, 100, 0s
+  section T9 · ckpt
+    system + tools :done, 0, 14
+    history :done, 14, 88
+    turn 9 → standby : 88, 101
+  section T10 · grace 1/2
+    system + tools :done, 0, 14
+    history :done, 14, 101
+    turn 10 : 101, 105
+  section T11 · grace 2/2
+    system + tools :done, 0, 14
+    history :done, 14, 105
+    turn 11 : 105, 108
+  section T12 · locked
+    system + tools :done, 0, 14
+    ckpt :active, 14, 20
+    msg : 20, 24
+```
+
+## Reference
+
 ### Architecture & Mechanics
 
 1. **Default-On Compaction, Opt-In Goal & Wake**
@@ -22,7 +281,7 @@
                - **Changing the goal requires the user, always.** Once a goal is opted into, the agent may *propose* a change via the `goal_set` tool (`text`, `reason`) — the proposal goes through `ctx.ui.confirm(...)` (2000-char-truncated preview in the dialog, 12,000-char hard cap on the goal) and applies only with user approval. The user can also change the goal directly: `/waypoint goal show|set|clear|reset|here|draft`. `goal clear` renders `<pinned_context status="empty" source="..." />` (deliberately no mandate); `goal reset` discards the custom goal and re-seeds from the branch at the next checkpoint; `goal here` pins the latest user message as the goal; `goal draft` asks the agent to propose a change via `goal_set` (blocked while a compaction is queued or in flight). There is no agent-side path around the gate.
        - **Goal changes take effect at the next compaction** — rendered live from the memory file at compaction time, so a goal set seconds before `agent_end` (even during a queued compaction) is what gets baked in. `goal_set` is blocked while a compaction is queued or the hard lock is engaged; the user-facing `goal set` is not.
        - **Pi-native compactions lose the mandate.** The extension cancels pi's `threshold` compactions unconditionally — its own checkpoint path no longer goes through pi at all. Pi's default `/compact` (manual) and `overflow` (API `context_length_exceeded`) paths still fall through to pi's built-in summarizer, which knows nothing of the goal — no `<pinned_context>`, no `<working_memory>`, no agent summary re-injected. A pi CompactionEntry also breaks the cut's anchor verification (the added summary message shifts `prefixCount`), so elision drops conservative-style: the checkpoint is prepended, the full history flows, and the cut is cleared — the grace-lock escalation exists to make the overflow case improbable.
-       - **Cache semantics:** writing the goal to the file never enters context and never busts the cache. Goal edits take effect at the *next* compaction — piggybacking on the full-prefix miss compaction already causes. To apply a goal change immediately, run `/waypoint compact`, which asks the agent to `checkpoint` right away. A manual compaction costs exactly the same full-prefix cache miss as any trigger — never cheaper, but at low budgets it is nearly free in dollars, and at high budgets you would compact soon anyway.
+       - **Cache semantics:** writing the goal to the file never enters context and never busts the cache. Goal edits take effect at the *next* compaction — piggybacking on the full-prefix miss compaction already causes. To apply a goal change immediately, run `/waypoint checkpoint now`, which asks the agent to `checkpoint` right away. A manual compaction costs exactly the same full-prefix cache miss as any trigger — never cheaper, but at low budgets it is nearly free in dollars, and at high budgets you would compact soon anyway.
        - If `continueAfter: true`, the agent_end cut dispatches `pi.sendUserMessage(..., { deliverAs: "steer" })` to immediately resume work on `nextObjective`.
        - **The cut is verified on every request, not trusted.** Before eliding, the `context` hook checks that `messages[prefixCount - 1]` still matches the stored anchor (role + trailing 200 chars, mirroring pi's projection rules: `message`/`custom_message`/`branch_summary`/`compaction` entries each produce one visible non-system message). If the branch no longer lines up — fork, tree navigation, `context_edit` — nothing is dropped: the checkpoint still rides the head of the request, the cut record is **dropped** (a fresh `checkpoint` re-establishes elision), and the user gets a one-time warning. Dropping live messages is never the failure mode; at worst the elision is lost and the full history flows again.
 4. **Capped Title + Body KV Store (**`.pi/memory/<sessionId>.json`**)**
@@ -34,7 +293,7 @@
     - `/waypoint wake every <minutes>` is the **opt-in repeating cron**: every $X$ minutes idle the agent receives a keep-awake tick and keeps working (with the same pressure check). When set, it takes precedence over `once`. The cron is deliberately opt-in so Orca bots keep their own wake events in charge of ordinary idle activity.
     - `/waypoint wake off` clears both modes and any active deferral; `wake` with no subcommand shows both plus the deferral.
    - `wake_defer` (tool, agent-side): silences **all** wake modes for N minutes — **any duration is allowed** (`wake_defer({ minutes: 300 })` is fine), or `0` to clear early. The local-model cache rule is enforced *at deferral time*: the local KV cache has **no TTL** — other local sessions evict it via memory pressure within ~10-15m of silence, and a bust re-reads the whole prefix. So when the prefix is **25k+ tokens — or 5k+ above the post-compact floor, if that is larger** (the smallest prefix the session can have: system + tools + checkpoint; self-measured from the first response after each checkpoint is applied (see §6), bootstrapped 20k, measured ~20.7k in the live session, reset on model switch), the tool **auto-queues a shrink checkpoint first** — applying the same cut the agent's own `checkpoint` would, one planned, controlled cache bust at a known moment, then the session sleeps on a minimal prefix. At the floor, no compaction — sleeping is cheap. If the agent already called `checkpoint` this turn, its summary wins and nothing is queued. The deferral is persisted (survives restarts), shown in the footer as `⏸Nm` and in `status`, is respected by both wake modes, and is cleared by any explicit `wake …` configuration from the user.
-   - `/waypoint compact` sends a `<force_compact>` steer on demand: the agent persists critical notes and calls `checkpoint` (same discipline as the once-mode path). It is a full-prefix cache miss like any compaction; there is no way around that, but it makes goal pivots effective now rather than at the next natural compaction.
+   - `/waypoint checkpoint now` sends a `<force_compact>` steer on demand: the agent persists critical notes and calls `checkpoint`, which applies at the end of that turn (same discipline as the once-mode path). It is a full-prefix cache miss like any compaction; there is no way around that, but it makes goal pivots effective now rather than at the next natural compaction.
 6. **Durability Across Restarts**
     - Everything durable lives in `.pi/memory/<sessionId>.json` (atomic tmp-file + rename on every mutation): `enabled` (default `true`), `budgetTokens` (default `null`: window minus headroom; Orca bots `64000`), `keepAwakeMinutes` (default `0`), `idleCompactMinutes` (default `45`), `minPinnedTurns`, `anchorEntryId`, `goalSeedRequested`, `pinnedContext`, the KV store, and — so a restart cannot escape them — the grace counter `overBudgetTurns`, the idle-wake latch `idleCompactWarned`, and any `pendingCompaction` queued by `checkpoint`.
        - Legacy files without `graceTurns` / `idleCompactMinutes` keep the old values (**5** grace turns, **15m** idle nudge); every newly written file pins the new defaults (2 / 45m). Run `/waypoint reset` to upgrade an old session in place — it restores the shipped budget/grace/wake defaults without touching the goal, KV or checkpoint.
@@ -89,7 +348,9 @@ sequenceDiagram
 
 ### Tooling Surface
 
-- **Commands:** a single entry point, `/waypoint` (bare = help + current state): `on [here]` · `off` · `reset` · `status` · `budget <0.3-0.95>` · `wake <once|every> <minutes>` · `wake off` · `goal [show|set|clear|reset|here|draft]` · `compact` · `help`. `reset` restores the shipped budget/grace/wake defaults (useful for pre-upgrade sessions) while keeping the goal, KV notes and checkpoint state. Subcommands and arguments tab-complete. One wake concept, two strengths: `once` (default 45m) fires a shrink steer once per idle streak when the prefix is over the reclaim gate, `every` is the opt-in repeating cron (same pressure check); `wake every` takes precedence.
+- **Commands:** a single entry point, `/waypoint` (bare = help + current state): `on [here]` · `off` · `reset` · `status` · `budget <64k|tokens|off>` · `wake <once|every> <minutes>` · `wake off` · `settle <on|off|show>` · `goal [show|set|clear|reset|here|draft]` · `checkpoint <show|apply|dismiss|now>` · `settings <init|show>` · `help`. `reset` restores the shipped budget/grace/wake defaults (useful for pre-upgrade sessions) while keeping the goal, KV notes and checkpoint state. Subcommands and arguments tab-complete. One wake concept, two strengths: `once` (default 45m) fires a shrink steer once per idle streak when the prefix is over the reclaim gate, `every` is the opt-in repeating cron (same pressure check); `wake every` takes precedence.
+- **Settle poke:** off by default (on for Orca bots); `settle on` enables it. When a run settles with nothing pending, the agent is asked once to `checkpoint(continueAfter: false, applyNow: true)` if nothing is running in the background, so the session can be torn down on a small prefix. If it declines, the 45m idle nudge is the second chance.
+- **Settings file:** `/waypoint settings init` writes `.pi/waypoint.json` (`settle`, `budget`, `idleMinutes`) from the current session; when present it applies at every session start. Bad values are reported and ignored; an old `policy` key is ignored silently.
 - **Cache economics (local models).** Every byte of the request head (system prompt + tool schemas) that changes busts the prefix cache — on local Apple-Silicon inference a cold re-read of the current prefix is minutes of compute, so the design minimizes head churn: the protocol block is static apart from the ceiling line (model/budget switches only), volatile budget telemetry rides per-turn appended messages, compaction is a full-wipe whose only new bytes are the agent's own checkpoint, and any sleep happens on a prefix at or below floor+5k (wake_defer auto-shrinks otherwise), so an eviction mid-sleep is a cheap re-read. The remaining intentional busts: tool set on enable/disable/goal-wake-opt-in, each compaction's new summary, and the one *planned* bust a long deferral triggers when the prefix is fat. Telemetry stays lean on purpose: messages exist only at tick-fires and tool calls (1-2 lines each) — never per-turn bloat.
 - **Tools:** `checkpoint`, `memory_store` — declared by default with compaction. `goal_set` appears only after a goal opt-in; `wake_defer` appears whenever a wake mode is configured (including the 45m default nudge). `goal_set` is hard-blocked like the other tools while a compaction is queued or the grace lock is engaged, and every applied goal change requires explicit user confirmation. `wake_defer` is the one tool the agent can use on the wake watchdog; it never changes the user's configured cadence, only silences it until the deferral expires or the user re-configures.
 - **Renaming:** the extension used to ship `/propagate`, `/keep-awake`, `idle` and the `pin` subcommand; they are now subcommands of `/waypoint` (`wake every` / `wake once` / `goal` respectively). Old command names no longer resolve. The internal checkpoint tag remains `<pinned_context>` (an internal wire format, renamed concept only).
