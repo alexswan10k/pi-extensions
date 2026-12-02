@@ -48,8 +48,8 @@ assert.equal(
 	mod.parseModels(lmSource, {
 		models: [{ type: "llm", key: "lfm3-vl-2b", loaded_instances: [{ config: { context_length: 64000, parallel: 4 } }] }],
 	})[0].contextWindow,
-	16000,
-	"LM Studio splits context across parallel slots",
+	64000,
+	"LM Studio reports full model context; parallel slots do not reduce per-session window",
 );
 assert.deepEqual(
 	mod.parseModels(unSource, {
@@ -224,7 +224,7 @@ assert.equal(mod.messageTokens([{ role: "system", content: "x".repeat(40000) }])
 
 const small = cand("lfm3-vl-2b", "lmstudio", 16000);
 const big = cand("unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "unsloth", 131072);
-assert.equal(mod.chooseForContext([small, big], 20000), big, "a long prompt avoids a 16k-slot model");
+assert.equal(mod.chooseForContext([small, big], 20000), big, "a long prompt avoids a small-context model");
 assert.equal(mod.chooseForContext([small, big], 5000), small, "a short prompt uses the normal ranking");
 
 const urlStub = stubFetch();
@@ -326,7 +326,7 @@ bigStub.routes.set("http://ls:1234/api/v1/models", () =>
 );
 const bigRegistry = [
 	{ provider: "unsloth", id: "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q2_K_XL", name: "DeepSeek", input: ["text"], cost: {}, contextWindow: 131072, maxTokens: 32000 },
-	{ provider: "lmstudio", id: "lfm3-vl-2b", name: "LFM2", input: ["text"], cost: {}, contextWindow: 16000, maxTokens: 4000 },
+	{ provider: "lmstudio", id: "lfm3-vl-2b", name: "LFM2", input: ["text"], cost: {}, contextWindow: 64000, maxTokens: 4000 },
 ];
 const bigCtx = {
 	model: { provider: "dynamic", id: "auto", api: "pi-virtual" },
@@ -335,11 +335,11 @@ const bigCtx = {
 		getAll: () => bigRegistry,
 	},
 };
-const longMessages = [{ role: "system", content: "x".repeat(100000) }, { role: "user", content: "go" }];
+const longMessages = [{ role: "system", content: "x".repeat(300000) }, { role: "user", content: "go" }];
 const bigRouter = mod.virtualModelDefinition({ registerProvider: () => {} }, bigStub.fetchImpl, 0);
 try {
 	const routed = await bigRouter.route({ model: bigCtx.model, thinkingLevel: "off", reason: "user", messages: longMessages }, bigCtx);
-	assert.equal(routed.model.id, "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q2_K_XL", "a long prompt routes away from the 16k-slot model");
+	assert.equal(routed.model.id, "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q2_K_XL", "a long prompt routes away from a model whose context cannot fit");
 	const retried = await bigRouter.route({
 		model: bigCtx.model,
 		thinkingLevel: "off",

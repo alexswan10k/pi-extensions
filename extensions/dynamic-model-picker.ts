@@ -169,9 +169,7 @@ export function parseModels(source: Source, data: any): DiscoveredModel[] {
 			id = row.key;
 			loaded = true;
 			const config = row.loaded_instances[0]?.config;
-			const context = Number(config?.context_length || row.max_context_length);
-			const parallel = Math.max(1, Number(config?.parallel) || 1);
-			contextWindow = context ? Math.floor(context / parallel) : undefined;
+			contextWindow = config?.context_length || row.max_context_length;
 		} else {
 			id = row.id || row.key;
 			loaded =
@@ -369,8 +367,8 @@ export function virtualModelDefinition(
 		name: "Dynamic (auto)",
 		thinkingLevels: ["off"],
 		input: ["text"],
-		contextWindow: 16_000,
-		maxTokens: 4_000,
+		contextWindow: 1_048_576,
+		maxTokens: 32_000,
 		async route(request, ctx) {
 			const level = request.failed?.thinkingLevel ?? request.previous?.thinkingLevel ?? request.thinkingLevel ?? "off";
 			const previous = request.previous?.model;
