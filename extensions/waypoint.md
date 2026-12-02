@@ -16,7 +16,7 @@
 3. **Full-Wipe Compaction + Pinned Context + Continuation**
      - When the agent calls `checkpoint({ summary, keepFirstTurns, continueAfter, nextObjective, memoryUpserts })`:
        - Any further tool calls in the same turn are blocked so the turn settles cleanly.
-       - A checkpoint is a **proposal** until it is applied. `checkpoint` takes `mode: "supersede"|"extend"` (default `supersede`): `supersede` replaces pending checkpoints, `extend` keeps them. When applied, pending checkpoints are rolled into one `<compaction_summary>` and the **latest** checkpoint snapshot defines the cut boundary. Under `policy always` it is applied at `agent_end`; under the default `cold` it watches TTFT on the next real user turn and applies+retries if the first token is late (cache likely cold/reloaded); under `ask` only `/waypoint checkpoint apply` applies it. Applying makes a **cut**: the extension computes the visible-message count and anchor of the current branch, stopping at the last point where no tool call is unanswered (a tool call and its result are never separated), persists `{ checkpoint, prefixCount, anchorRole, anchorSample, createdAt }` in `.pi/memory/<session>.json`, and (best-effort) appends a custom `waypoint_checkpoint` audit entry. **No pi compaction entry is ever written — `ctx.compact()` is not called.** From then on the `context` hook (fired before every provider request) returns `[checkpoint as a compactionSummary] + messages since the cut`, verbatim. The transcript file and the TUI are untouched; only the model's window shrinks.
+       - A checkpoint is a **proposal** until it is applied. `checkpoint` takes `mode: "supersede"|"extend"` (default `supersede`): `supersede` replaces pending checkpoints, `extend` keeps them. When applied, pending checkpoints are rolled into one `<compaction_summary>` and the **latest** checkpoint snapshot defines the cut boundary. Under `policy always` it is applied at `agent_end`; under the default `cold` it watches TTFT on the next real user turn and, if the first token is late (cache likely cold/reloaded), applies it, aborts and retries the turn compacted (see §6); under `ask` only `/waypoint checkpoint apply` applies it. Applying makes a **cut**: the extension computes the visible-message count and anchor of the current branch, stopping at the last point where no tool call is unanswered (a tool call and its result are never separated), persists `{ checkpoint, prefixCount, anchorRole, anchorSample, createdAt }` in `.pi/memory/<session>.json`, and (best-effort) appends a custom `waypoint_checkpoint` audit entry. **No pi compaction entry is ever written — `ctx.compact()` is not called.** From then on the `context` hook (fired before every provider request) returns `[checkpoint as a compactionSummary] + messages since the cut`, verbatim. The transcript file and the TUI are untouched; only the model's window shrinks.
         - The **session goal is optional**. When set, it is baked into the checkpoint at the top (`<pinned_context source="..." updated="...">`), followed by `<working_memory>` and `<compaction_summary>`. With no goal, the checkpoint starts at `<working_memory>` — no empty marker, no mandate. Each goal is capped at **12,000 chars** (~3k tokens).
         - **The goal is a persisted document, not a re-extraction, and it is opt-in.** It lives in `.pi/memory/<session>.json` (`pinnedContext: { text, source, updatedAt }` plus a `goalSeedRequested` flag). Fresh sessions have neither: no goal, no nudge, no `goal_set` tool. You opt in with `/waypoint on here` (seed from the latest user message, interactively kept/edited/skipped), `goal set <text>`, `goal here`, `goal reset` (seed from the session root or the stored `anchorEntryId` at the next checkpoint), or `goal draft`. Only then does seeding happen; `skip` and `goal clear` leave no goal at all and never re-seed lazily. The seed keeps between `minPinnedTurns` (default **1**) and `MAX_PINNED_TURNS` (**4**) turns of history, clamped per turn at 12,000 chars. If the anchor no longer resolves on the branch (e.g. after tree navigation), the seed falls back to the session root and a warning is shown. Once set, the goal is re-injected **verbatim**; `keepFirstTurns` only steers the seed, it does not re-extract. There is no per-turn "propose a goal" nudge.
                - **Changing the goal requires the user, always.** Once a goal is opted into, the agent may *propose* a change via the `goal_set` tool (`text`, `reason`) — the proposal goes through `ctx.ui.confirm(...)` (2000-char-truncated preview in the dialog, 12,000-char hard cap on the goal) and applies only with user approval. The user can also change the goal directly: `/waypoint goal show|set|clear|reset|here|draft`. `goal clear` renders `<pinned_context status="empty" source="..." />` (deliberately no mandate); `goal reset` discards the custom goal and re-seeds from the branch at the next checkpoint; `goal here` pins the latest user message as the goal; `goal draft` asks the agent to propose a change via `goal_set` (blocked while a compaction is queued or in flight). There is no agent-side path around the gate.
@@ -40,10 +40,45 @@
        - Legacy files without `graceTurns` / `idleCompactMinutes` keep the old values (**5** grace turns, **15m** idle nudge); every newly written file pins the new defaults (2 / 45m). Run `/waypoint reset` to upgrade an old session in place — it restores the shipped budget/grace/wake defaults without touching the goal, KV or checkpoint.
     - On `session_start` the file is reloaded. A checkpoint queued before the process died (between `checkpoint` and `agent_end`) is restored, tool calls stay blocked, and it is executed at the next turn end — the agent resumes with the checkpoint summary instead of silently unbounded growth.
    - Never persisted: `isBusy` / `isCompacting` (an interrupted compaction is always safely retriable) and the idle watchdog clock (reset at every `session_start`).
-   - **Cold is detected by TTFT on real user turns, not a synthetic probe.** Under the default `checkpoint policy cold` (`ask` and `always` are the alternatives), when a checkpoint is pending the next real user `before_agent_start` arms a TTFT watchdog. The budget is `max(10s, 3*expectedPrefill+5s)` where expected prefill comes from smoothed observed prompt-tokens/TTFT samples (fallback 10s).
-   - **Fast first token / stream delta:** watchdog clears, checkpoint stays proposed, prefix cache stays warm. `message_update` text/thinking/toolcall deltas count as first token; if no deltas arrive, assistant `message_end` clears the watch.
-   - **Late first token:** waypoint aborts the in-flight request, marks pending checkpoints `applyOnProposal`, saves state, notifies the user, and replays the original prompt as a fresh `steer` user message after a short delay. `context_with_system` applies the rolled-up checkpoint before that replayed request goes out, so the retried turn runs on `[system + checkpoint + post-cut tail]`.
-   - **Scope/limits:** only real user messages, not waypoint pokes. This is a TTFT heuristic, not proof of KV-cache state; replay is a new request and can lose in-flight non-idempotent side effects. The timer is not persisted; a resumed session re-arms on the next eligible user turn.
+   - **Cold is detected by TTFT on real user turns, not a synthetic probe.** Under the default `checkpoint policy cold` (`ask` and `always` are the alternatives), when a checkpoint is pending the next real user `before_agent_start` (or a `wake every` keep-awake tick — it carries the full prefix too) arms a TTFT watchdog. The budget is relative to **warm** TTFT: `clamp(3 × smoothed warm TTFT, 10s, 60s)`, 10s until a sample exists. A warm sample is a first token that beat the current budget; anything slower is never learned, so a cold turn cannot inflate the budget.
+   - **Fast first token / stream delta:** watchdog clears, checkpoint stays proposed, prefix cache stays warm, and the TTFT is folded into the warm average. `message_update` text/thinking/toolcall deltas count as first token; if no deltas arrive, assistant `message_end` clears the watch.
+   - **Late first token:** waypoint rolls the pending checkpoints up and **applies the cut immediately** (recorded before the abort, so every request from here on is elided), aborts the in-flight request, notifies the user, then waits until pi reports idle (`ctx.isIdle()`, polled every 50ms, up to 5s) and resends the original prompt as a fresh turn. A steer sent while the aborted run is still winding down would be queued into the dying run and lost; if pi is still busy at the deadline the resend is queued as a `followUp` instead. The retried request runs on `[system + checkpoint + post-cut tail]`.
+   - **No duplicate prompt.** The transcript keeps the first attempt: `[user X, waypoint telemetry, assistant(aborted), user X]`. pi drops the aborted reply on its own; the `context` hook also drops the first copy of the prompt, so the model sees it once and strict chat templates never see two user turns in a row. The collapse is narrow: identical text, and only aborted/errored replies or `waypoint_*` telemetry in between, with at least one aborted/errored reply. It runs after the cut is sliced, so the cut's `prefixCount` still indexes the raw transcript.
+   - **Idle wakes respect a staged checkpoint.** The 45m `wake once` nudge does not fire while a checkpoint is pending — it would re-read the whole uncompacted (likely cold) prefix only to ask for another checkpoint. The opt-in `wake every` cron still fires (the user asked for it), sends the plain tick rather than the pressure one, and that tick is TTFT-watched like a user turn.
+   - **Scope/limits:** real user turns and `keep_awake_tick`s only; settle/force-compact/resume pokes are not watched. This is a TTFT heuristic, not proof of KV-cache state; the resend is a new request and can lose in-flight non-idempotent side effects. Neither the timer nor the warm average is persisted; a resumed session re-arms on the next eligible turn at the 10s floor.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant W as waypoint
+    participant P as pi
+    participant M as Model server
+
+    Note over W: Agent called checkpoint → proposal stored (policy cold), nothing cut
+    Note over M: Idle… model may be unloaded / KV evicted
+    U->>P: next message X
+    P->>W: before_agent_start (user)
+    W->>W: arm TTFT timer = clamp(3 × warm TTFT, 10s, 60s)
+    P->>M: full uncompacted prefix + X
+    alt first token before timer (cache warm)
+        M-->>P: token delta
+        P->>W: message_update
+        W->>W: clear timer, learn warm TTFT, keep proposal
+    else timer fires (cache cold)
+        W->>W: roll up proposals, apply cut now
+        W->>P: ctx.abort()
+        P--xM: cancel request
+        loop every 50ms until ctx.isIdle() (≤5s)
+            W->>P: idle?
+        end
+        W->>P: sendUserMessage(X)
+        P->>W: context hook
+        W->>W: elide pre-cut history, collapse duplicate X + aborted reply
+        P->>M: system + checkpoint + tail + X (small prefix)
+        M-->>P: response
+    end
+```
    - State is cwd-scoped: resuming the session file from a *different* working directory starts from a fresh memory file by design.
     - A corrupt memory file degrades to safe defaults (compaction on, no goal, no repeating cron, 45m idle nudge), never to a crash or a half-loaded state.
    - Covered by `extensions/waypoint.test.mjs` (boot → kill → reboot against the same workspace, plus the goal lifecycle: seed → user override → agent rewrite approve/reject → clear → reset, and the interactive enable-time flow (keep/edit/skip)), wired into `npm test`.

@@ -177,7 +177,8 @@ interface RuntimeState {
   requestWatchTimer: ReturnType<typeof setTimeout> | null;
   requestWatchArmed: boolean;
   cacheTimeoutReplay: { prompt?: string; messageType?: string } | null;
-  prefillTps: number | null;
+  warmTtftMs: number | null; // smoothed warm time-to-first-token on watched turns (never persisted)
+  measureTtft: boolean; // the armed watch's first token is a warm-TTFT sample
   requestStartedAt: number | null;
   contextBody: any[] | null; // the transcript as the `context` hook received it, before any elision (never persisted)
   lastActiveAt: number; // idle clock: reset at every session start, never persisted
@@ -249,7 +250,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     requestWatchTimer: null,
     requestWatchArmed: false,
     cacheTimeoutReplay: null,
-    prefillTps: null,
+    warmTtftMs: null,
+    measureTtft: false,
     requestStartedAt: null,
     contextBody: null,
     lastActiveAt: Date.now(),
@@ -1151,17 +1153,23 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // --- Cold-cache detection: TTFT watch on real user turns ---
   // If a pending checkpoint exists and the next real user request doesn't produce a
   // first token before the TTFT budget, the cache is likely cold (model reloaded/evicted).
-  // We abort, mark checkpoints to apply, and replay the same prompt; context_with_system
-  // applies the rolled-up cut before the replayed request goes out.
+  // We abort, apply the rolled-up checkpoint right away (the cut is recorded, so the
+  // `context` hook elides from the next request on), wait for pi to go idle, then resend
+  // the same prompt. collapseRetriedPrompts hides the aborted first attempt.
+  //
+  // The budget is relative to *warm* TTFT: with a warm cache only the new tokens are
+  // prefilled, so first token is quick; cold, the whole prefix is re-read. Warm samples
+  // are first tokens that beat the current budget; anything slower is not learned from.
   const CACHE_TTFT_FLOOR_MS = 10_000;
-  const promptTokensOf = (u: any): number => (Number(u?.input) || 0) + (Number(u?.cacheRead) || 0) + (Number(u?.cacheWrite) || 0);
-  function cacheTimeoutMs(prefixTokens: number): number {
-    if (state.prefillTps && state.prefillTps > 0) {
-      // Expected prefill = tokens / tps. Allow 3x + 5s overhead, min 10s.
-      const expectedMs = (prefixTokens / state.prefillTps) * 1000;
-      return Math.max(CACHE_TTFT_FLOOR_MS, Math.ceil(expectedMs * 3 + 5_000));
-    }
-    return CACHE_TTFT_FLOOR_MS;
+  const CACHE_TTFT_CAP_MS = 60_000;
+  const WARM_TTFT_FACTOR = 3;
+  const REPLAY_POLL_MS = 50;
+  const REPLAY_MAX_WAIT_MS = 5_000;
+  const WATCHED_POKE = /^\s*<keep_awake_tick[\s>]/; // wake ticks carry the full prefix too
+  function cacheTimeoutMs(): number {
+    const warm = state.warmTtftMs;
+    if (!(warm && warm > 0)) return CACHE_TTFT_FLOOR_MS;
+    return Math.min(CACHE_TTFT_CAP_MS, Math.max(CACHE_TTFT_FLOOR_MS, Math.ceil(warm * WARM_TTFT_FACTOR)));
   }
   function clearRequestWatch(): void {
     if (state.requestWatchTimer !== null) clearTimeout(state.requestWatchTimer);
@@ -1169,57 +1177,98 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.requestWatchArmed = false;
     state.requestStartedAt = null;
   }
-  function notePrefillSample(promptTokens: number, durationMs: number): void {
-    if (!(promptTokens > 0) || !(durationMs > 250)) return;
-    const sample = promptTokens / (durationMs / 1000);
-    // Exponential smoothing; keep samples plausible.
-    if (sample < 100 || sample > 200_000) return;
-    state.prefillTps = state.prefillTps ? state.prefillTps * 0.7 + sample * 0.3 : sample;
+  function noteWarmTtft(durationMs: number): void {
+    if (!(durationMs > 0) || durationMs > cacheTimeoutMs()) return; // slower than the budget: not a warm sample
+    state.warmTtftMs = state.warmTtftMs ? state.warmTtftMs * 0.7 + durationMs * 0.3 : durationMs;
   }
-  function noteFirstToken(ctx: ExtensionContext): void {
+  function noteFirstToken(_ctx: ExtensionContext): void {
     if (!state.requestWatchArmed) return;
     const started = state.requestStartedAt;
+    const measure = state.measureTtft;
     clearRequestWatch();
+    state.measureTtft = false;
     state.cacheTimeoutReplay = null;
-    const { tokens } = getBudgetMetrics(ctx);
-    if (started) notePrefillSample(tokens, Date.now() - started);
+    if (started && measure) noteWarmTtft(Date.now() - started);
+  }
+  /** Resend the prompt once the aborted run has wound down; a steer queued into a dying run is lost. */
+  function replayWhenIdle(ctx: ExtensionContext, prompt: string): void {
+    const deadline = Date.now() + REPLAY_MAX_WAIT_MS;
+    const attempt = () => {
+      const idle = (ctx as any).isIdle?.();
+      if (idle === false && Date.now() < deadline) {
+        setTimeout(attempt, REPLAY_POLL_MS);
+        return;
+      }
+      try {
+        // Still busy at the deadline means something else started a run: queue behind it.
+        pi.sendUserMessage(prompt, { deliverAs: idle === false ? "followUp" : "steer" });
+      } catch {
+        ctx.ui?.notify?.("waypoint: could not resend your message after the cold-cache abort; please send it again.", "warning");
+      }
+    };
+    setTimeout(attempt, REPLAY_POLL_MS);
   }
   function armRequestWatch(ctx: ExtensionContext, event: any): void {
     clearRequestWatch();
+    state.measureTtft = false;
     if (!state.persisted.enabled || state.persisted.policy !== "cold" || !proposalList().length) return;
     if ((event as any)?.messageType !== "user") return;
     const prompt = typeof (event as any)?.prompt === "string" ? (event as any).prompt : "";
-    if (WAYPOINT_POKE.test(prompt)) return;
-    const { tokens } = getBudgetMetrics(ctx);
-    const timeoutMs = cacheTimeoutMs(tokens);
+    if (WAYPOINT_POKE.test(prompt) && !WATCHED_POKE.test(prompt)) return;
+    const timeoutMs = cacheTimeoutMs();
     state.requestWatchArmed = true;
+    state.measureTtft = true;
     state.requestStartedAt = Date.now();
     state.cacheTimeoutReplay = { prompt, messageType: (event as any)?.messageType };
     state.requestWatchTimer = setTimeout(() => {
       const replay = state.cacheTimeoutReplay;
       clearRequestWatch();
+      state.measureTtft = false;
       state.cacheTimeoutReplay = null;
       if (!state.persisted.enabled || !proposalList().length) return;
       const n = proposalList().length;
+      // Flip compaction on now: the cut is recorded before the abort, so the retry
+      // (and every request after it) goes out as [system + checkpoint + tail].
+      if (!applyProposal(ctx)) return;
+      applyQueuedCut(ctx, state.persisted.pendingCompaction!, false);
       ctx.ui?.notify?.(
-        `Cache looks cold (no first token in ${Math.round(timeoutMs / 1000)}s). Aborting, applying ${n > 1 ? `${n} rolled-up checkpoints` : "checkpoint"}, and retrying.`,
+        `Cache looks cold (no first token in ${Math.round(timeoutMs / 1000)}s). Aborted, applied ${n > 1 ? `${n} rolled-up checkpoints` : "the checkpoint"}, retrying compacted.`,
         "warning"
       );
-      // Apply on the next outgoing request, then replay the user's prompt.
-      for (const x of proposalList()) x.applyOnProposal = true;
-      saveState(ctx);
       (ctx as any).abort?.();
-      if (replay?.messageType === "user" && typeof replay.prompt === "string") {
-        // Retry as a fresh user turn after abort settles.
-        setTimeout(() => {
-          try {
-            pi.sendUserMessage(replay.prompt, { deliverAs: "steer" });
-          } catch {
-            // If agent is already gone, the user can resend manually.
-          }
-        }, 100);
+      if (replay?.messageType === "user" && typeof replay.prompt === "string" && replay.prompt) {
+        replayWhenIdle(ctx, replay.prompt);
       }
     }, timeoutMs);
+  }
+
+  // A cold-cache retry resends the user's prompt, so the transcript holds
+  // [user X, (waypoint telemetry), assistant(aborted), user X]. pi already drops the
+  // aborted reply; drop the first attempt too so the model sees the prompt once and
+  // strict chat templates never see two user turns in a row. Only collapses when every
+  // message between the two copies is an aborted/errored reply or waypoint telemetry,
+  // and at least one aborted/errored reply is there.
+  function collapseRetriedPrompts(messages: any[]): any[] {
+    let out = messages;
+    for (let j = out.length - 1; j > 0; j--) {
+      const second = out[j];
+      if (second?.role !== "user") continue;
+      const text = messageSample(second);
+      let i = j - 1;
+      let failedReplies = 0;
+      while (i >= 0) {
+        const m = out[i];
+        if (m?.role === "assistant" && (m.stopReason === "aborted" || m.stopReason === "error")) failedReplies++;
+        else if (!(m?.role === "custom" && typeof m.customType === "string" && m.customType.startsWith("waypoint_"))) break;
+        i--;
+      }
+      const first = out[i];
+      if (i >= 0 && failedReplies > 0 && first?.role === "user" && messageSample(first) === text) {
+        out = [...out.slice(0, i), ...out.slice(j)];
+        j = i + 1; // keep scanning before the collapsed copy
+      }
+    }
+    return out;
   }
 
   // Apply pending checkpoints to the request about to go out. Pending checkpoints are rolled
@@ -1244,7 +1293,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was not applied and the history is sent in full.", "warning");
       return undefined;
     }
-    return { messages: [...head, checkpointMessage(cut), ...body.slice(cut.prefixCount)], rolledUp };
+    return { messages: [...head, checkpointMessage(cut), ...collapseRetriedPrompts(body.slice(cut.prefixCount))], rolledUp };
   }
 
   // Execute queued checkpoint as soon as the agent turn settles
@@ -1280,8 +1329,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           !wakeActive() ||
           state.isBusy ||
           state.isCompacting ||
-          state.persisted.pendingCompaction ||
-          state.persisted.proposal
+          state.persisted.pendingCompaction
         ) {
           return;
         }
@@ -1295,7 +1343,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
         const idleMs = Date.now() - state.lastActiveAt;
         const { tokens, budgetPercent, floorTokens, historyTokens } = getBudgetMetrics(ctx);
-        const pressure = overReclaimGate(ctx);
+        // A pending checkpoint already stages the shrink: asking for another one would
+        // re-read the whole uncompacted prefix just to checkpoint again.
+        const staged = proposalList().length > 0;
+        const pressure = !staged && overReclaimGate(ctx);
 
         // Two lean message shapes; the pressure one turns the (likely already
         // happened) eviction into a planned shrink: compact, then rest.
@@ -1308,7 +1359,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           `Idle ${state.persisted.keepAwakeMinutes || state.persisted.idleCompactMinutes}m. Check <working_memory>; act only if something changed.\n` +
           `</keep_awake_tick>`;
 
-        // Mode 1: Keep-Awake Cron
+        // Mode 1: Keep-Awake Cron. Still fires with a checkpoint pending (the user asked
+        // for regular wakes); the tick is TTFT-watched like a user turn, so a cold one is
+        // aborted and retried on the compacted prefix.
         if (state.persisted.keepAwakeMinutes > 0) {
           if (idleMs >= state.persisted.keepAwakeMinutes * 60_000) {
             state.lastActiveAt = Date.now();
@@ -1322,6 +1375,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         // Mode 2: Idle shrink notice (only when keep-awake is off): fires once
         // per idle streak when the prefix is worth reclaiming.
         if (
+          !staged &&
           state.persisted.idleCompactMinutes > 0 &&
           !(state.persisted.settleCompact && state.persisted.settleCompacted) &&
           !state.persisted.idleCompactWarned &&
@@ -2633,7 +2687,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
     state.contextBody = msgs; // the transcript before this hook elides it, for a cut applied later in this request
     const cut = state.persisted.cut;
-    if (!cut) return;
+    if (!cut) {
+      const collapsed = collapseRetriedPrompts(msgs);
+      return collapsed === msgs ? undefined : { messages: collapsed };
+    }
     const idx = cut.prefixCount - 1;
     const last = idx >= 0 ? msgs[idx] : undefined;
     const intact =
@@ -2643,7 +2700,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       last.role === cut.anchorRole &&
       messageSample(last).endsWith(cut.anchorSample);
     if (intact) {
-      return { messages: [checkpointMessage(cut), ...msgs.slice(cut.prefixCount)] };
+      // Collapse after slicing: the cut's prefixCount indexes the raw transcript.
+      return { messages: [checkpointMessage(cut), ...collapseRetriedPrompts(msgs.slice(cut.prefixCount))] };
     }
     const checkpoint = checkpointMessage(cut);
     state.persisted.cut = null;
@@ -2652,7 +2710,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "waypoint: the cut boundary no longer matches the transcript (fork/navigation/context edit?) — the cut was dropped and history is not elided. The checkpoint still rides this request; a fresh checkpoint re-establishes elision.",
       "warning"
     );
-    return { messages: [checkpoint, ...msgs] };
+    return { messages: [checkpoint, ...collapseRetriedPrompts(msgs)] };
   });
 
   // Apply pending checkpoints on outgoing request when explicitly requested/policy requires.

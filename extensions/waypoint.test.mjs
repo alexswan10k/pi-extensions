@@ -685,100 +685,240 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
 }
 
 // ---- Phase 19: cold cache is detected by TTFT on real user turns ------------
-{
+// Fake timers: setTimeout records {fn, ms}; tests fire them by hand.
+function fakeClock() {
+	const real = { now: Date.now, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+	const clock = { now: 1_000_000, timers: [] };
+	Date.now = () => clock.now;
+	globalThis.setTimeout = (fn, ms) => { const id = clock.timers.length; clock.timers.push({ fn, ms, cleared: false, fired: false }); return id; };
+	globalThis.clearTimeout = (id) => { if (clock.timers[id]) clock.timers[id].cleared = true; };
+	clock.fire = (t) => { t.fired = true; t.fn(); };
+	clock.pending = (ms) => clock.timers.filter((t) => !t.cleared && !t.fired && (ms === undefined || t.ms === ms));
+	clock.restore = () => { Date.now = real.now; globalThis.setTimeout = real.setTimeout; globalThis.clearTimeout = real.clearTimeout; };
+	return clock;
+}
+async function coldSession(id, opts = {}) {
 	const branch = BRANCH.map((e) => ({ ...e }));
-	const s = boot("sess-cold-timeout", { tokens: 40000, branch });
+	const s = boot(id, { tokens: 40000, branch, ...opts });
 	await s.events.session_start({}, s.ctx);
 	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.tools.checkpoint.execute("w1", { summary: "settled summary", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.tools.checkpoint.execute(`${id}-cp`, { summary: `${id} summary`, continueAfter: false }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
-	assert.ok(s.readMemory().proposals?.length, "checkpoint proposed");
+	assert.equal(s.readMemory().proposals?.length, 1, "checkpoint proposed, not applied");
+	assert.equal(s.readMemory().cut, null, "cold policy: no cut at turn end");
+	return { s, branch };
+}
+const user = (text) => ({ role: "user", content: text });
+const abortedReply = () => ({ role: "assistant", content: [], stopReason: "aborted" });
+const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", content: "<waypoint_budget/>" });
 
-	const realNow = Date.now;
-	const realSetTimeout = globalThis.setTimeout;
-	const realClearTimeout = globalThis.clearTimeout;
-	let now = 1_000_000;
-	const timers = [];
-	Date.now = () => now;
-	globalThis.setTimeout = (fn, ms) => { const id = timers.length; timers.push({ fn, ms, cleared: false }); return id; };
-	globalThis.clearTimeout = (id) => { if (timers[id]) timers[id].cleared = true; };
+// Cold path: no first token in time → abort, cut applied at once, prompt resent once pi is idle,
+// and the retried request carries the checkpoint plus the prompt exactly once.
+{
+	const { s, branch } = await coldSession("sess-cold-timeout");
+	let idle = false;
+	s.ctx.isIdle = () => idle;
+	const clock = fakeClock();
 	try {
 		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
-		assert.equal(timers[0]?.ms, 10000, "default cold-cache TTFT floor is 10s with no prefill stats");
-		now += 10001;
-		timers[0].fn();
-		assert.equal(s.abortCalls.length, 1, "slow TTFT request is aborted");
-		assert.ok(s.readMemory().proposals?.[0]?.applyOnProposal, "proposals marked for apply after timeout");
+		const watch = clock.pending(10000)[0];
+		assert.ok(watch, "default TTFT budget is the 10s floor with no warm samples");
+		clock.now += 10001;
+		clock.fire(watch);
+		assert.equal(s.abortCalls.length, 1, "slow first token aborts the request");
 		assert.match(notified(s), /no first token/i, "timeout reported as TTFT");
-		const replay = timers.find((t) => t.ms === 100 && !t.cleared);
-		assert.ok(replay, "replay scheduled");
-		replay.fn();
-		assert.equal(s.sent.length, 1, "user prompt replayed as steer");
+		const cut = s.readMemory().cut;
+		assert.ok(cut, "the checkpoint is applied at the timeout, before the retry goes out");
+		assert.deepEqual(s.readMemory().proposals, [], "applied proposals are cleared");
+		assert.match(cut.checkpoint, /sess-cold-timeout summary/, "cut carries the checkpoint summary");
+
+		// The aborted run is still winding down: nothing is sent yet.
+		clock.fire(clock.pending(50)[0]);
+		assert.equal(s.sent.length, 0, "no resend while pi is still busy (a steer into a dying run is lost)");
+		idle = true;
+		clock.fire(clock.pending(50)[0]);
+		assert.equal(s.sent.length, 1, "prompt resent once idle");
+		assert.equal(s.sent[0].msg, "next question", "the same prompt is resent");
+		assert.equal(s.sent[0].opts.deliverAs, "steer", "resent as a fresh turn");
+
+		// The retry: transcript holds the first attempt, its telemetry and the aborted reply.
+		const transcript = [...branch.filter((e) => e.type === "message").map((e) => e.message), user("next question"), budgetNote(), abortedReply(), user("next question"), budgetNote()];
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
+		assert.equal(clock.pending(10000).length, 0, "the compacted retry is not watched again (nothing pending)");
+		const out = await s.events.context({ messages: transcript }, s.ctx);
+		assert.equal(out.messages[0].role, "compactionSummary", "checkpoint heads the retried request");
+		const users = out.messages.filter((m) => m.role === "user");
+		assert.deepEqual(users.map((m) => m.content), ["next question"], "the prompt appears once; the history before the cut is gone");
+		assert.ok(!out.messages.some((m) => m.stopReason === "aborted"), "the aborted attempt is dropped");
+		assert.equal(out.messages.at(-1).customType, "waypoint_budget", "the retry's own telemetry stays");
 	} finally {
-		Date.now = realNow;
-		globalThis.setTimeout = realSetTimeout;
-		globalThis.clearTimeout = realClearTimeout;
+		clock.restore();
 	}
 }
 
-// Warm path: first token delta clears watch, no abort.
+// A run that never goes idle: the resend queues as a follow-up instead of being dropped.
 {
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const s = boot("sess-warm-ttft", { tokens: 40000, branch });
-	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.tools.checkpoint.execute("w2", { summary: "summary", continueAfter: false }, undefined, undefined, s.ctx);
-	await s.events.agent_end({}, s.ctx);
-	const realNow = Date.now;
-	const realSetTimeout = globalThis.setTimeout;
-	const realClearTimeout = globalThis.clearTimeout;
-	let now = 1_000_000;
-	const timers = [];
-	Date.now = () => now;
-	globalThis.setTimeout = (fn, ms) => { const id = timers.length; timers.push({ fn, ms, cleared: false }); return id; };
-	globalThis.clearTimeout = (id) => { if (timers[id]) timers[id].cleared = true; };
+	const { s } = await coldSession("sess-cold-busy");
+	s.ctx.isIdle = () => false;
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		for (let i = 0; i < 200 && s.sent.length === 0; i++) {
+			clock.now += 50;
+			clock.fire(clock.pending(50)[0]);
+		}
+		assert.equal(s.sent.length, 1, "resent at the deadline");
+		assert.equal(s.sent[0].opts.deliverAs, "followUp", "still busy at the deadline: queued behind the active run");
+	} finally {
+		clock.restore();
+	}
+}
+
+// Warm path: first token in time clears the watch, keeps the proposal and learns warm TTFT.
+{
+	const { s } = await coldSession("sess-warm-ttft");
+	const clock = fakeClock();
 	try {
 		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
-		now += 500;
+		const watch = clock.pending(10000)[0];
+		clock.now += 500;
 		await s.events.message_update({ assistantMessageEvent: { type: "text_delta", delta: "hi" } }, s.ctx);
-		assert.ok(timers[0]?.cleared, "TTFT clears the watchdog");
-		now += 20000;
-		if (timers[0] && !timers[0].cleared) timers[0].fn();
-		assert.equal(s.abortCalls.length, 0, "fast first token not aborted");
-		assert.equal(s.readMemory().proposals?.length, 1, "proposal retained on fast first token");
+		assert.ok(watch.cleared, "first token clears the watch");
+		assert.equal(s.abortCalls.length, 0, "fast first token is not aborted");
+		assert.equal(s.readMemory().proposals?.length, 1, "proposal stays proposed on a warm cache");
+		assert.equal(s.readMemory().cut, null, "warm cache: nothing cut");
 	} finally {
-		Date.now = realNow; globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout;
+		clock.restore();
 	}
 }
 
-// Prefill stats: observed TTFT rate reduces/increases timeout.
+// The budget follows warm TTFT: 3x the smoothed warm sample, floored at 10s and capped at 60s.
+// Slow first tokens (past the budget) are never learned as warm.
 {
-	const branch = BRANCH.map((e) => ({ ...e }));
-	const s = boot("sess-prefill-tps", { tokens: 50000, branch });
-	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
-	await s.tools.checkpoint.execute("w3", { summary: "summary", continueAfter: false }, undefined, undefined, s.ctx);
-	await s.events.agent_end({}, s.ctx);
-	// Simulate an observed 5000 tok/s prefill sample (50k tokens in 10s).
-	const realNow = Date.now; let now = 1_000_000; Date.now = () => now;
-	const realSetTimeout = globalThis.setTimeout; const realClearTimeout = globalThis.clearTimeout;
-	let timerMs = null;
-	globalThis.setTimeout = (fn, ms) => { timerMs = ms; return 1; };
-	globalThis.clearTimeout = () => {};
+	const { s } = await coldSession("sess-warm-budget");
+	const clock = fakeClock();
+	const turn = async (ttftMs) => {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "t" }, s.ctx);
+		const watch = clock.pending().find((t) => t.ms >= 10000);
+		clock.now += ttftMs;
+		await s.events.message_update({ assistantMessageEvent: { type: "thinking_delta", delta: "." } }, s.ctx);
+		await s.events.agent_end({}, s.ctx);
+		return watch.ms;
+	};
 	try {
-		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "a" }, s.ctx);
-		now += 10000;
-		await s.events.message_update({ assistantMessageEvent: { type: "text_delta", delta: "ok" } }, s.ctx);
-		// now arm again with learned prefillTps
-		now += 12000;
+		assert.equal(await turn(6000), 10000, "first watch uses the floor");
+		assert.equal(await turn(6000), 18000, "6s warm TTFT → 18s budget");
+		assert.equal(await turn(9000), 18000, "budget for this turn still from the first sample");
+		const learned = clock.pending().length; // no pending timers left between turns
+		assert.equal(learned, 0, "every watch was cleared");
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "t" }, s.ctx);
+		const next = clock.pending().find((t) => t.ms >= 10000);
+		assert.equal(next.ms, Math.ceil((6000 * 0.7 + 9000 * 0.3) * 3), "smoothed warm sample drives the budget");
+		clock.now += 1; await s.events.message_end({ message: { role: "assistant" } }, s.ctx); await s.events.agent_end({}, s.ctx);
+
+		// a first token slower than the budget is not a warm sample
+		const before = (await (async () => { await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "t" }, s.ctx); return clock.pending().find((t) => t.ms >= 10000); })());
+		clock.now += before.ms + 1;
+		await s.events.message_update({ assistantMessageEvent: { type: "text_delta", delta: "late" } }, s.ctx); // arrived just after the deadline, timer not yet run
 		await s.events.agent_end({}, s.ctx);
-		await s.tools.checkpoint.execute("w4", { summary: "summary2", continueAfter: false }, undefined, undefined, s.ctx);
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "t" }, s.ctx);
+		assert.ok(clock.pending().find((t) => t.ms >= 10000).ms <= before.ms, "a slow first token does not raise the budget");
 		await s.events.agent_end({}, s.ctx);
-		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "b" }, s.ctx);
-		assert.ok(timerMs >= 10000, "timeout has 10s floor");
-		assert.ok(timerMs < 120000, "timeout uses observed prefill rate");
 	} finally {
-		Date.now = realNow; globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout;
+		clock.restore();
+	}
+	const { s: big } = await coldSession("sess-warm-cap");
+	const c2 = fakeClock();
+	try {
+		for (let i = 0; i < 12; i++) {
+			await big.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "t" }, big.ctx);
+			const w = c2.pending().find((t) => t.ms >= 10000);
+			c2.now += w.ms - 1; // as slow as the budget allows: keeps ratcheting up
+			await big.events.message_update({ assistantMessageEvent: { type: "text_delta", delta: "." } }, big.ctx);
+			await big.events.agent_end({}, big.ctx);
+		}
+		await big.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "t" }, big.ctx);
+		assert.equal(c2.pending().find((t) => t.ms >= 10000).ms, 60000, "budget is capped at 60s");
+		await big.events.agent_end({}, big.ctx);
+	} finally {
+		c2.restore();
+	}
+}
+
+// Only the user's turns (and wake ticks) are watched; other waypoint pokes are not.
+{
+	const { s } = await coldSession("sess-cold-pokes");
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "<force_compact>now</force_compact>" }, s.ctx);
+		assert.equal(clock.pending().length, 0, "force_compact poke is not watched");
+		await s.events.agent_end({}, s.ctx);
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "<keep_awake_tick budget=\"40%\">\nIdle</keep_awake_tick>" }, s.ctx);
+		assert.equal(clock.pending(10000).length, 1, "wake ticks carry the full prefix, so they are watched");
+		await s.events.agent_end({}, s.ctx);
+	} finally {
+		clock.restore();
+	}
+}
+
+// The collapse is narrow: a real reply between two identical prompts keeps both.
+{
+	const s = boot("sess-collapse-narrow", { tokens: 1000 });
+	await s.events.session_start({}, s.ctx);
+	const kept = [user("again"), { role: "assistant", content: "done", stopReason: "stop" }, user("again")];
+	assert.equal(await s.events.context({ messages: kept }, s.ctx), undefined, "a completed reply in between: both prompts are real");
+	const noAbort = [user("again"), budgetNote(), user("again")];
+	assert.equal(await s.events.context({ messages: noAbort }, s.ctx), undefined, "no failed reply in between: not a retry");
+	const different = [user("one"), abortedReply(), user("two")];
+	assert.equal(await s.events.context({ messages: different }, s.ctx), undefined, "different text: not a retry");
+	const retried = await s.events.context({ messages: [user("go"), abortedReply(), user("go"), abortedReply(), user("go")] }, s.ctx);
+	assert.deepEqual(retried.messages.map((m) => m.role), ["user"], "repeated retries collapse to one prompt");
+}
+
+// ---- Phase 19c: the idle watchdog leaves a pending checkpoint alone ----------
+{
+	const realSetInterval = globalThis.setInterval;
+	const realClearInterval = globalThis.clearInterval;
+	const realNow = Date.now;
+	let tick = null;
+	globalThis.setInterval = (fn) => { tick = fn; return 777; };
+	globalThis.clearInterval = () => {};
+	delete globalThis.__pi_waypoint_timer_v1__;
+	let now = realNow();
+	Date.now = () => now;
+	try {
+		// once-mode (default 45m): with a proposal staged, no nudge — it would re-read the
+		// whole cold prefix only to checkpoint again.
+		const { s } = await coldSession("sess-idle-staged", { tokens: 60000 });
+		now += 46 * 60_000;
+		await tick();
+		assert.equal(s.sent.length, 0, "no idle nudge while a checkpoint is pending");
+
+		// control: same session shape without a proposal does get the nudge
+		const plain = boot("sess-idle-plain", { tokens: 60000 });
+		await plain.events.session_start({}, plain.ctx);
+		await plain.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "work" }, plain.ctx);
+		await plain.events.agent_end({}, plain.ctx);
+		now += 46 * 60_000;
+		await tick();
+		assert.equal(plain.sent.length, 1, "without a pending checkpoint the 45m nudge fires");
+		assert.match(plain.sent[0].msg, /keep_awake_tick pressure="1"/, "and it is the pressure nudge");
+
+		// every-mode: the user asked for regular wakes, so the tick still fires — but as the
+		// plain tick (the checkpoint already exists), and it is TTFT-watched.
+		const { s: cron } = await coldSession("sess-idle-cron", { tokens: 60000 });
+		await cron.commands["waypoint"].handler("wake every 10", cron.ctx);
+		now += 11 * 60_000;
+		await tick();
+		assert.equal(cron.sent.length, 1, "repeating wake still fires");
+		assert.doesNotMatch(cron.sent[0].msg, /pressure="1"/, "no second checkpoint request while one is pending");
+	} finally {
+		globalThis.setInterval = realSetInterval;
+		globalThis.clearInterval = realClearInterval;
+		Date.now = realNow;
+		delete globalThis.__pi_waypoint_timer_v1__;
 	}
 }
 
@@ -830,27 +970,25 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
 
 // ---- Phase 19b: resumed session keeps proposals; timeout still protects ----
 {
-	const realNow = Date.now; let now = 1_000_000; Date.now = () => now;
-	const realSetTimeout = globalThis.setTimeout; const realClearTimeout = globalThis.clearTimeout;
-	const timers = [];
-	globalThis.setTimeout = (fn, ms) => { const id=timers.length; timers.push({fn,ms,cleared:false}); return id; };
-	globalThis.clearTimeout = (id) => { if(timers[id]) timers[id].cleared=true; };
+	const clock = fakeClock();
 	try {
 		const first = boot("sess-resume-timeout", { tokens: 40000 });
 		await first.events.session_start({}, first.ctx);
 		await first.commands["waypoint"].handler("checkpoint policy cold", first.ctx);
 		await first.tools.checkpoint.execute("r1", { summary: "resume summary", continueAfter: false }, undefined, undefined, first.ctx);
 		await first.events.agent_end({}, first.ctx);
-		now += 40 * 60_000;
+		clock.now += 40 * 60_000;
 		const resumed = boot("sess-resume-timeout", { tokens: 40000 });
 		await resumed.events.session_start({}, resumed.ctx);
 		assert.ok(resumed.readMemory().proposals?.length, "proposal restored on resume");
 		await resumed.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "back again" }, resumed.ctx);
-		timers[0].fn(); timers.find(t=>t.ms===100&&!t.cleared)?.fn();
+		clock.fire(clock.pending(10000)[0]);
+		clock.fire(clock.pending(50)[0]);
 		assert.equal(resumed.abortCalls.length, 1, "resumed cold turn times out and aborts");
-		assert.ok(resumed.readMemory().proposals?.[0]?.applyOnProposal, "proposal marked for apply");
+		assert.ok(resumed.readMemory().cut, "checkpoint applied on the resumed session");
+		assert.equal(resumed.sent.at(-1)?.msg, "back again", "prompt resent");
 	} finally {
-		Date.now = realNow; globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout;
+		clock.restore();
 	}
 }
 
