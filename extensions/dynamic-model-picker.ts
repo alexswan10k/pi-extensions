@@ -83,6 +83,24 @@ const DISCOVERY_CACHE_MS = 5000;
 const VIRTUAL_PROVIDER = "dynamic";
 const VIRTUAL_ID = "auto";
 const VIRTUAL_API = "pi-virtual";
+const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * The thinking level a routed physical model can actually run: `off` for a non-reasoning model,
+ * otherwise the wanted level or the nearest lower one the model's thinkingLevelMap allows.
+ */
+export function levelFor(model: any, wanted: string): any {
+	if (!model?.reasoning) return "off";
+	const map = model.thinkingLevelMap && typeof model.thinkingLevelMap === "object" ? model.thinkingLevelMap : null;
+	const start = THINKING_ORDER.indexOf(wanted as (typeof THINKING_ORDER)[number]);
+	if (start <= 0) return "off";
+	if (!map) return wanted;
+	for (let i = start; i > 0; i--) {
+		const level = THINKING_ORDER[i];
+		if (map[level] !== null) return level;
+	}
+	return "off";
+}
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const SOURCE_TYPES: SourceType[] = ["lmstudio", "unsloth", "openai", "strata", "llamacpp"];
 
@@ -734,30 +752,37 @@ export function virtualModelDefinition(
 		provider: VIRTUAL_PROVIDER,
 		id: VIRTUAL_ID,
 		name: "Dynamic (auto)",
-		thinkingLevels: ["off"],
+		// Offer every level so the user's pick (pi's thinking selector) reaches the router; each
+		// route clamps it to what the physical model it lands on can actually do.
+		thinkingLevels: THINKING_ORDER,
 		input: ["text"],
 		contextWindow: 1_048_576,
 		maxTokens: 32_000,
 		async route(request, ctx) {
-			const level = request.failed?.thinkingLevel ?? request.previous?.thinkingLevel ?? request.thinkingLevel ?? "off";
+			// A new user turn (or a direct call) takes the level the user has selected now. Follow-ups
+			// and retries of the same turn keep the level that turn started with.
+			const sameTurnLevel = request.failed?.thinkingLevel ?? request.previous?.thinkingLevel;
+			const wantedLevel = request.reason === "user" || request.reason === "direct"
+				? request.thinkingLevel ?? sameTurnLevel ?? "off"
+				: sameTurnLevel ?? request.thinkingLevel ?? "off";
 			const previous = request.previous?.model;
 			const overflow = /context size|context length|overflow/i.test(String(request.failed?.message?.errorMessage || ""));
 			if (request.reason === "retry" && request.failed?.model && !overflow) {
-				return { model: request.failed.model, thinkingLevel: level };
+				return { model: request.failed.model, thinkingLevel: levelFor(request.failed.model, wantedLevel) };
 			}
 			if (request.reason === "continuation" && previous && !overflow) {
-				return { model: previous, thinkingLevel: level };
+				return { model: previous, thinkingLevel: levelFor(previous, wantedLevel) };
 			}
 			const candidates = await candidatesFor(ctx, request.signal);
 			const sources = lastSources.length ? lastSources : resolveSources();
 			const needed = messageTokens(request.messages) + 4000;
 			const fitting = candidates.filter((candidate) => (candidate.discovered.contextWindow || 0) >= needed);
 			if (!overflow && previous && fitting.some((candidate) => candidate.model.provider === previous.provider && candidate.model.id === previous.id)) {
-				return { model: previous, thinkingLevel: level };
+				return { model: previous, thinkingLevel: levelFor(previous, wantedLevel) };
 			}
 			const best = chooseForContext(candidates, needed);
-			if (best?.model) return { model: best.model, thinkingLevel: level };
-			if (previous && !isVirtual(previous)) return { model: previous, thinkingLevel: level };
+			if (best?.model) return { model: best.model, thinkingLevel: levelFor(best.model, wantedLevel) };
+			if (previous && !isVirtual(previous)) return { model: previous, thinkingLevel: levelFor(previous, wantedLevel) };
 			const strataDown = sources.find((s) => {
 				if (!isStrataLike(s)) return false;
 				const h = (s as any)._lastHealth || lastHealthByKey.get(`${s.type}|${s.provider}|${s.urls.join(",")}`);
@@ -781,7 +806,7 @@ export function virtualModelDefinition(
 				const detail = h?.detail ? ` (${h.detail})` : "";
 				throw new Error(`llama.cpp ${llamacppDown.provider} at ${base} unavailable${detail}; start llama-server on 8080`);
 			}
-			if (physical) return { model: physical, thinkingLevel: level };
+			if (physical) return { model: physical, thinkingLevel: levelFor(physical, wantedLevel) };
 			if (strataDown) {
 				const h = (strataDown as any)._lastHealth || lastHealthByKey.get(`${strataDown.type}|${strataDown.provider}|${strataDown.urls.join(",")}`);
 				throw new Error(strataActionableError(strataDown, h));

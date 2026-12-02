@@ -16,10 +16,8 @@ const MAX_PIN_CHARS = 12000;
 const DEFAULT_GRACE_TURNS = 2;
 const LEGACY_GRACE_TURNS = 5; // sessions that opted in under the old default keep their longer grace
 // The ceiling is the whole physical window minus headroom, so the final checkpoint has room
-// to be written. Orca bots default to an absolute 64k ceiling instead. Goal stays opt-in; the
-// only default wake is one idle nudge after 45m, never the repeating keep-awake cron.
+// to be written. Goal stays opt-in; the only default wake is one idle nudge after 45m, never the repeating keep-awake cron.
 const HEADROOM_TOKENS = 10_000;
-const BOT_BUDGET_TOKENS = 64_000;
 const MIN_BUDGET_TOKENS = 4_000;
 const DEFAULT_IDLE_COMPACT_MINUTES = 45;
 // Session-file entry type that holds the whole waypoint state. Pi writes these to the
@@ -108,7 +106,7 @@ interface PinnedContext {
 
 interface PersistedSessionState {
   enabled: boolean;
-  budgetTokens: number | null; // absolute ceiling override; null = window minus headroom (Orca bots: 64k)
+  budgetTokens: number | null; // absolute ceiling override; null = window minus headroom
   keepAwakeMinutes: number; // 0 = disabled (default)
   idleCompactMinutes: number; // 45 = one self-compact nudge after 45m idle (default); 0 = off
   settleCompact: boolean;
@@ -433,7 +431,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
     state.persisted = {
       enabled: true,
-      budgetTokens: isOrcaBot(ctx.cwd) ? BOT_BUDGET_TOKENS : null,
+      budgetTokens: null,
       keepAwakeMinutes: 0,
       idleCompactMinutes: DEFAULT_IDLE_COMPACT_MINUTES,
       settleCompact: isOrcaBot(ctx.cwd),
@@ -689,8 +687,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   function currentFloor(): number {
     const p = state.persisted;
     const cut = p.cut;
-    if (!cut) return p.cacheFloorTokens;
+    // No active cut (never cut, or dropped because the boundary stopped matching): the request
+    // carries no checkpoint, so strip the one baked into the last measurement.
     const head = Math.max(0, p.cacheFloorTokens - p.floorCheckpointTokens);
+    if (!cut) return head;
     return head + estimateTextTokens(cut.checkpoint);
   }
   // Context size while pi's figure is stale: pi only trusts the last response's usage, and
@@ -723,8 +723,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const estimate = postCutEstimate(ctx);
     // Never above pi's own figure: elision only ever shrinks a request.
     const tokens = estimate !== null ? Math.min(piTokens, estimate) : piTokens;
+    // Floor, not round: 99.6% must not display as 100% and trip the 100% grace/lock logic early.
     const budgetPercent =
-      budgetCeiling > 0 ? Math.round((tokens / budgetCeiling) * 100) : 0;
+      budgetCeiling > 0 ? Math.floor((tokens / budgetCeiling) * 100) : 0;
 
     const history = Math.max(0, tokens - floor);
     return {
@@ -1912,7 +1913,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     { value: "off", description: "Disable compaction; clears goal opt-in, wake timers, pending compaction" },
     { value: "reset", description: "Reset budget/grace/wake config to defaults; keeps goal, KV and checkpoint" },
     { value: "status", description: "Full state: budget bar, goal, anchor, KV store, timers" },
-    { value: "budget", description: "Set/show the context ceiling: `budget 64k` | `budget <tokens>` | `budget off` (default: window minus 10k; Orca bots 64k)" },
+    { value: "budget", description: "Set/show the context ceiling: `budget 64k` | `budget <tokens>` | `budget off` (default: window minus 10k)" },
     { value: "wake", description: "Idle nudge: `once <minutes>` (default 45m: self-compact once per idle streak) or `every <minutes>` (opt-in repeating cron) | `off` (clears deferral)" },
     { value: "settle", description: "Settle-time checkpoint proposal: `on|off|show` (off by default)" },
     { value: "settings", description: "Settings file (cross-session, opt-in): `init` writes .pi/waypoint.json from this session | `show`" },
@@ -1995,7 +1996,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  reset              Restore default config (window minus 10k ceiling, 2 grace turns, 45m idle",
       "                     nudge, no repeating cron). Keeps goal, KV and checkpoint state.",
       "  status             Full state: budget bar, goal, anchor, KV, timers.",
-      "  budget <64k|tokens|off>  Context ceiling in tokens. Default: window minus 10k headroom (Orca bots: 64k).",
+      "  budget <64k|tokens|off>  Context ceiling in tokens. Default: window minus 10k headroom.",
       "                     No argument prints the current value.",
       "  wake once <minutes>",
       "                     DEFAULT 45m. Once per idle streak, after N minutes idle",
@@ -2190,7 +2191,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
       if (sub === "reset") {
         state.persisted.enabled = true;
-        state.persisted.budgetTokens = isOrcaBot(ctx.cwd) ? BOT_BUDGET_TOKENS : null;
+        state.persisted.budgetTokens = null;
         state.persisted.graceTurns = DEFAULT_GRACE_TURNS;
         state.persisted.keepAwakeMinutes = 0;
         state.persisted.idleCompactMinutes = DEFAULT_IDLE_COMPACT_MINUTES;
@@ -2207,7 +2208,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         ensureGlobalWatchdog();
         updateFooterStatus(ctx);
         ctx.ui.notify(
-          `Config reset to defaults: window minus ${HEADROOM_TOKENS / 1000}k ceiling (Orca bots 64k), ${DEFAULT_GRACE_TURNS} grace turns, settle poke on, ${DEFAULT_IDLE_COMPACT_MINUTES}m idle nudge, repeating cron off, memory store ${state.persisted.memoryStore ? "on" : "off"}. Goal, KV notes and checkpoint state kept.`,
+          `Config reset to defaults: window minus ${HEADROOM_TOKENS / 1000}k ceiling, ${DEFAULT_GRACE_TURNS} grace turns, settle poke on, ${DEFAULT_IDLE_COMPACT_MINUTES}m idle nudge, repeating cron off, memory store ${state.persisted.memoryStore ? "on" : "off"}. Goal, KV notes and checkpoint state kept.`,
           "info"
         );
         return;

@@ -298,8 +298,15 @@ try {
 	assert.equal(first.model.id, "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", "a fresh user turn picks the biggest loaded model");
 	const cached = await router.route(request("user", nineB), routerCtx);
 	assert.equal(cached.model, nineB, "a loaded previous model wins to keep its cache");
-	assert.equal(cached.thinkingLevel, "medium", "the previous thinking level survives the route");
+	assert.equal(cached.thinkingLevel, "off", "a new user turn takes the thinking level selected now");
 	const continued = await router.route(request("continuation", fourteenB), routerCtx);
+	assert.equal(continued.thinkingLevel, "off", "a non-reasoning routed model is clamped to off");
+	const reasoningModel = { provider: "lmstudio", id: "think-9b", reasoning: true };
+	const sameTurn = await router.route({ ...request("continuation", reasoningModel), previous: { model: reasoningModel, thinkingLevel: "medium" } }, routerCtx);
+	assert.equal(sameTurn.thinkingLevel, "medium", "a follow-up keeps the level its turn started with");
+	assert.equal(mod.levelFor({ reasoning: true, thinkingLevelMap: { medium: null, low: "low" } }, "medium"), "low", "unsupported level steps down");
+	assert.equal(mod.levelFor({ reasoning: false }, "high"), "off", "non-reasoning model is off");
+	assert.equal(mod.levelFor({ reasoning: true }, "xhigh"), "xhigh", "supported level passes through");
 	assert.equal(continued.model, fourteenB, "tool follow-ups stay on the model that handled the turn");
 	const retried = await router.route(request("retry", nineB, fourteenB), routerCtx);
 	assert.equal(retried.model, fourteenB, "retries stay on the failed model");
