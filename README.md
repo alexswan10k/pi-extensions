@@ -325,15 +325,44 @@ Sources default to Unsloth Studio (`http://127.0.0.1:8888/v1`, key taken from
   "sources": [
     { "type": "unsloth", "provider": "unsloth", "url": "http://127.0.0.1:8888/v1", "token": "$UNSLOTH_API_KEY" },
     { "type": "lmstudio", "provider": "lmstudio", "url": "http://127.0.0.1:1234" },
+    {
+      "type": "strata",
+      "provider": "strata",
+      "baseUrl": "http://127.0.0.1:18092/v1",
+      "apiKey": "local",
+      "healthPath": "/health",
+      "modelsPath": "/v1/models",
+      "chatPath": "/v1/chat/completions",
+      "aliases": { "inkling": "inkling-4b" },
+      "priority": 10,
+      "enabled": true,
+      "models": [
+        {
+          "id": "inkling-4b",
+          "name": "Inkling 4B",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 8192,
+          "maxTokens": 2048,
+          "compat": { "supportsDeveloperRole": true, "supportsReasoningEffort": false }
+        }
+      ]
+    },
+    { "type": "llamacpp", "provider": "llamacpp", "url": "http://127.0.0.1:8080/v1" },
     { "type": "openai", "provider": "my-server", "url": "http://localhost:8000/v1", "token": "$MY_KEY" }
   ]
 }
 ```
 
-`url` may be a string or an ordered list of fallback URLs. Tokens accept `$ENV`
-and `${ENV}` references. The `openai` type is the generic future-facing adapter:
-it reads `/models` and accepts rows with `loaded: true` or
-`status.value === "loaded"`.
+`url`/`baseUrl` may be a string or an ordered list of fallback URLs. Tokens accept `$ENV`
+and `${ENV}` references. Sources support `healthPath`, `modelsPath`, `chatPath`, `aliases`,
+`models[]`, `priority`, and `enabled`. The `openai` type is the generic adapter: it reads
+`/models` and accepts rows with `loaded: true` or `status.value === "loaded"`. `strata`/`unbiasedstrata`
+use `GET /health` readiness, `GET /v1/models` when exposed, and fallback to configured static models.
+
+`strata`/`unbiasedstrata` sources target a single-instance Strata server (default `http://127.0.0.1:18092/v1`, one active model per 8GB GPU). Discovery probes `GET /health`, then `GET /v1/models` when available; if `/v1/models` is absent, it falls back to configured `models`/`aliases` and marks only the currently loaded/available model selectable. Strata model metadata is preserved on registration (`reasoning`, `input`, `contextWindow`, `maxTokens`, `compat`, `samplingParams`, `cost`, `headers`).
+
+`llamacpp`/`llama.cpp` sources target a single loaded llama-server (default `http://127.0.0.1:8080/v1`). If `/v1/models` omits load signals (common for raw llama.cpp), API presence is treated as usable when unambiguous; `/health` is probed as fallback.
 
 ### Always-on routing: `dynamic/auto`
 

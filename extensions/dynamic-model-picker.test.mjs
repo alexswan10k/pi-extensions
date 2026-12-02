@@ -33,6 +33,7 @@ assert.equal(mod.paramScore("mistral-large-4-1t-a52b"), 52);
 
 const lmSource = { type: "lmstudio", provider: "lmstudio", urls: ["http://ls:1234"] };
 const unSource = { type: "unsloth", provider: "unsloth", urls: ["http://un:8888/v1"], token: "key" };
+const strataSource = { type: "strata", provider: "strata", urls: ["http://127.0.0.1:18092/v1"], token: "local" };
 
 assert.deepEqual(
 	mod.parseModels(lmSource, {
@@ -60,6 +61,15 @@ assert.deepEqual(
 		],
 	}).map((m) => m.id),
 	["unsloth/Qwen3.8-27B-GGUF"],
+);
+assert.deepEqual(
+	mod.parseModels(strataSource, {
+		data: [
+			{ id: "inkling-4b", loaded: true, name: "Inkling 4B", contextWindow: 8192, maxTokens: 2048, reasoning: false, input: ["text"], compat: { supportsDeveloperRole: true, supportsReasoningEffort: false } },
+			{ id: "other-7b", loaded: false },
+		],
+	}).map((m) => m.id),
+	["inkling-4b"],
 );
 
 const stub = stubFetch();
@@ -89,12 +99,14 @@ fs.writeFileSync(path.join(agentDir, "lmstudio.json"), JSON.stringify({ urls: [{
 fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({ providers: { unsloth: { baseUrl: "http://unsloth:8888/v1", apiKey: "unsloth-key" } } }));
 process.env.TEST_TOKEN = "lm-key";
 const defaults = mod.resolveSources({ homeDir: home });
-assert.equal(defaults.length, 2);
-assert.equal(defaults[0].provider, "unsloth");
-assert.deepEqual(defaults[0].urls, ["http://unsloth:8888/v1", "http://127.0.0.1:8888/v1"]);
-assert.equal(defaults[0].token, "unsloth-key");
-assert.equal(defaults[1].provider, "lmstudio/gpu");
-assert.equal(defaults[1].token, "lm-key");
+assert.ok(defaults.some((s) => s.provider === "unsloth"));
+assert.ok(defaults.some((s) => s.provider === "lmstudio/gpu"));
+assert.ok(defaults.some((s) => s.type === "strata"), "default strata source is enumerated");
+const unslothDefault = defaults.find((s) => s.provider === "unsloth");
+assert.deepEqual(unslothDefault.urls, ["http://unsloth:8888/v1", "http://127.0.0.1:8888/v1"]);
+assert.equal(unslothDefault.token, "unsloth-key");
+const lmDefault = defaults.find((s) => s.provider === "lmstudio/gpu");
+assert.equal(lmDefault.token, "lm-key");
 
 const configPath = path.join(home, "sources.json");
 fs.writeFileSync(configPath, JSON.stringify({ sources: [
@@ -102,9 +114,11 @@ fs.writeFileSync(configPath, JSON.stringify({ sources: [
 	{ type: "unknown", provider: "nope", url: "http://c:8000/v1" },
 ] }));
 const configured = mod.resolveSources({ homeDir: home, configPath });
-assert.equal(configured.length, 1, "explicit config replaces the defaults");
-assert.deepEqual(configured[0].urls, ["http://a:8000/v1", "http://b:8000/v1"]);
-assert.equal(configured[0].token, "lm-key");
+assert.ok(configured.some((s) => s.provider === "custom"), "explicit config source included");
+assert.ok(configured.some((s) => s.provider === "unsloth"), "defaults still enumerated when explicit config present");
+const custom = configured.find((s) => s.provider === "custom");
+assert.deepEqual(custom.urls, ["http://a:8000/v1", "http://b:8000/v1"]);
+assert.equal(custom.token, "lm-key");
 
 assert.equal(mod.shouldSwitch("startup", ["node", "pi"]), true);
 assert.equal(mod.shouldSwitch("startup", ["node", "pi", "--model", "x"]), false);
@@ -311,7 +325,8 @@ try {
 	const cachedRouter = mod.virtualModelDefinition({ registerProvider: () => {} }, counted.fetchImpl, 60_000);
 	await cachedRouter.route(request("user"), routerCtx);
 	await cachedRouter.route(request("user"), routerCtx);
-	assert.equal(counted.calls.length, 1, "discovery is cached across requests within the TTL");
+	const lmCalls = counted.calls.filter((c) => c.url === "http://ls:1234/api/v1/models").length;
+	assert.equal(lmCalls, 1, "discovery is cached across requests within the TTL");
 } finally {
 	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
 }
@@ -351,3 +366,164 @@ try {
 } finally {
 	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
 }
+
+// Strata discovery: health + /v1/models + metadata passthrough
+{
+	const strata = stubFetch();
+	strata.routes.set("http://127.0.0.1:18092/health", () => strata.ok({ status: "ok", ready: true }));
+	strata.routes.set("http://127.0.0.1:18092/v1/models", () => strata.ok({
+		data: [
+			{ id: "inkling-4b", loaded: true, name: "Inkling 4B", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 2048, compat: { supportsDeveloperRole: true, supportsReasoningEffort: false }, samplingParams: { temperature: 0.2 }, headers: { "x-test": "1" } },
+			{ id: "qwen-7b", loaded: false },
+		],
+	}));
+	const source = { type: "strata", provider: "strata", urls: ["http://127.0.0.1:18092/v1"], token: "local", models: [
+		{ id: "inkling-4b", alias: "inkling", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 2048, compat: { supportsDeveloperRole: true, supportsReasoningEffort: false } },
+		{ id: "qwen-7b", alias: "qwen", reasoning: true, contextWindow: 32768 },
+	] };
+	const found = await mod.discover(source, strata.fetchImpl);
+	assert.equal(found.base, "http://127.0.0.1:18092/v1");
+	assert.deepEqual(found.models.filter((m) => m.available !== false).map((m) => m.id), ["inkling-4b"]);
+	const inkling = found.models.find((m) => m.id === "inkling-4b");
+	assert.equal(inkling.reasoning, false);
+	assert.deepEqual(inkling.compat, { supportsDeveloperRole: true, supportsReasoningEffort: false });
+	assert.deepEqual(inkling.samplingParams, { temperature: 0.2 });
+	assert.deepEqual(inkling.headers, { "x-test": "1" });
+}
+
+// Strata fallback: no /v1/models, health ok, configured model not confirmed loaded -> not selectable
+{
+	const strata = stubFetch();
+	strata.routes.set("http://127.0.0.1:18092/health", () => strata.ok({ status: "ok" }));
+	strata.routes.set("http://127.0.0.1:18092/v1/models", () => ({ ok: false, status: 404, json: async () => ({}) }));
+	const source = { type: "strata", provider: "strata", urls: ["http://127.0.0.1:18092/v1"], models: [{ id: "inkling-4b", contextWindow: 8192 }] };
+	const found = await mod.discover(source, strata.fetchImpl);
+	assert.equal(found.models.length, 1);
+	assert.equal(found.models[0].id, "inkling-4b");
+	assert.equal(found.models[0].available, false, "health alone does not confirm loaded model");
+}
+
+// Strata single loaded model: only loaded alias selectable
+{
+	const strata = stubFetch();
+	strata.routes.set("http://127.0.0.1:18092/health", () => strata.ok({ status: "ok" }));
+	strata.routes.set("http://127.0.0.1:18092/v1/models", () => strata.ok({ data: [{ id: "qwen-7b", loaded: true }] }));
+	const source = { type: "strata", provider: "strata", urls: ["http://127.0.0.1:18092/v1"], models: [
+		{ id: "inkling-4b", alias: "inkling", contextWindow: 8192 },
+		{ id: "qwen-7b", alias: "qwen", contextWindow: 32768 },
+	] };
+	const found = await mod.discover(source, strata.fetchImpl);
+	const selectable = found.models.filter((m) => m.available !== false && m.loaded !== false);
+	assert.deepEqual(selectable.map((m) => m.id), ["qwen-7b"]);
+	const inkling = found.models.find((m) => m.id === "inkling-4b");
+	assert.equal(inkling.available, false, "unloaded configured model is not selectable when another loaded model is known");
+
+	// unavailable models must not be registered as selectable provider models
+	const reg = [];
+	await mod.collectCandidates({ registerProvider: (n, c) => reg.push({ n, c }) }, { modelRegistry: { find: (p, id) => reg.flatMap((r) => r.c.models.map((m) => ({ ...m, provider: r.n }))).find((m) => m.provider === p && m.id === id), getAll: () => [] } }, [source], strata.fetchImpl);
+	assert.deepEqual(reg[0].c.models.map((m) => m.id), ["qwen-7b"], "only loaded strata model registered");
+}
+
+// Metadata passthrough during provider registration/merge
+{
+	process.env.DYNAMIC_MODEL_PICKER_CONFIG = path.join(home, "strata-reg.json");
+	fs.writeFileSync(process.env.DYNAMIC_MODEL_PICKER_CONFIG, JSON.stringify({ sources: [
+		{ type: "strata", provider: "strata", url: "http://127.0.0.1:18092/v1", token: "local", models: [
+			{ id: "inkling-4b", name: "Inkling 4B", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 2048, compat: { supportsDeveloperRole: true }, samplingParams: { top_p: 0.9 } },
+		] },
+	] }));
+	const strata = stubFetch();
+	strata.routes.set("http://127.0.0.1:18092/health", () => strata.ok({ status: "ok" }));
+	strata.routes.set("http://127.0.0.1:18092/v1/models", () => strata.ok({ data: [{ id: "inkling-4b", loaded: true }] }));
+	const registryModels = [{ provider: "strata", id: "inkling-4b", name: "Old", reasoning: true, input: ["text", "image"], cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, contextWindow: 4096, maxTokens: 1024, compat: { supportsReasoningEffort: false }, headers: { "x-old": "1" } }];
+	const registered = [];
+	const candidates = await mod.collectCandidates(
+		{ registerProvider: (name, config) => registered.push({ name, config }) },
+		{ modelRegistry: { find: (p, id) => registryModels.find((m) => m.provider === p && m.id === id) || registered.flatMap((r) => r.config.models.map((m) => ({ ...m, provider: r.name }))).find((m) => m.provider === p && m.id === id), getAll: () => registryModels } },
+		mod.resolveSources({ configPath: process.env.DYNAMIC_MODEL_PICKER_CONFIG }),
+		strata.fetchImpl,
+	);
+	assert.equal(candidates.length, 1);
+	const model = registered[0].config.models.find((m) => m.id === "inkling-4b");
+	assert.equal(model.reasoning, false, "source metadata overrides stale fields");
+	assert.deepEqual(model.cost, { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, "existing rich cost preserved when discovery omits it");
+	assert.deepEqual(model.input, ["text"]);
+	assert.equal(model.contextWindow, 8192);
+	assert.equal(model.maxTokens, 2048);
+	assert.equal(model.compat.supportsDeveloperRole, true);
+	assert.equal(model.compat.supportsReasoningEffort, false, "existing compat preserved when not overridden");
+	assert.deepEqual(model.samplingParams, { top_p: 0.9 });
+	assert.deepEqual(model.headers, { "x-old": "1" });
+	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
+}
+
+// Strata OpenAI-compatible SSE chat smoke (contract/probe shape)
+{
+	const strata = stubFetch();
+	strata.routes.set("http://127.0.0.1:18092/v1/chat/completions", () => ({
+		ok: true,
+		status: 200,
+		headers: new Map([["content-type", "text/event-stream"]]),
+		body: {
+			getReader() {
+				const chunks = [
+					new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'),
+					new TextEncoder().encode('data: [DONE]\n\n'),
+				];
+				let i = 0;
+				return { async read() { if (i < chunks.length) return { value: chunks[i++], done: false }; return { done: true }; } };
+			},
+		},
+		text: async () => "",
+		json: async () => ({}),
+	}));
+	const res = await strata.fetchImpl("http://127.0.0.1:18092/v1/chat/completions", { method: "POST", headers: { Authorization: "Bearer local" }, body: JSON.stringify({ model: "inkling-4b", stream: true, messages: [{ role: "user", content: "hi" }] }) });
+	assert.equal(res.ok, true);
+	const reader = res.body.getReader();
+	let out = "";
+	while (true) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		out += new TextDecoder().decode(value);
+	}
+	assert.match(out, /data: \{"choices"/);
+	assert.match(out, /data: \[DONE\]/);
+}
+
+// Strata down should be actionable when it is the only source
+{
+	process.env.DYNAMIC_MODEL_PICKER_CONFIG = path.join(home, "strata-only.json");
+	fs.writeFileSync(process.env.DYNAMIC_MODEL_PICKER_CONFIG, JSON.stringify({ sources: [
+		{ type: "strata", provider: "strata", url: "http://127.0.0.1:18092/v1", models: [{ id: "inkling-4b", contextWindow: 8192 }] },
+	] }));
+	const strata = stubFetch();
+	strata.routes.set("http://127.0.0.1:18092/health", () => ({ ok: false, status: 503, json: async () => ({}), text: async () => "down" }));
+	strata.routes.set("http://127.0.0.1:18092/v1/models", () => ({ ok: false, status: 503, json: async () => ({}), text: async () => "down" }));
+	const router = mod.virtualModelDefinition({ registerProvider: () => {} }, strata.fetchImpl, 0);
+	const ctx = { model: { provider: "dynamic", id: "auto", api: "pi-virtual" }, modelRegistry: { find: () => undefined, getAll: () => [] } };
+	await assert.rejects(() => router.route({ model: ctx.model, thinkingLevel: "off", reason: "user", messages: [] }, ctx), /start\/switch model on 18092/);
+	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
+}
+
+// llama.cpp: plain /v1/models with no load signal is treated as loaded when server is up
+{
+	const llama = stubFetch();
+	llama.routes.set("http://127.0.0.1:8080/v1/models", () => llama.ok({ data: [{ id: "local-model", object: "model" }] }));
+	llama.routes.set("http://127.0.0.1:8080/health", () => llama.ok({ status: "ok" }));
+	const source = { type: "llamacpp", provider: "llamacpp", urls: ["http://127.0.0.1:8080/v1"] };
+	const found = await mod.discover(source, llama.fetchImpl);
+	assert.equal(found.base, "http://127.0.0.1:8080/v1");
+	assert.deepEqual(found.models.map((m) => m.id), ["local-model"]);
+}
+
+// llama.cpp: no /v1/models but /health ok and no configured ambiguity => probe fallback model
+{
+	const llama = stubFetch();
+	llama.routes.set("http://127.0.0.1:8080/v1/models", () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" }));
+	llama.routes.set("http://127.0.0.1:8080/health", () => llama.ok({ status: "ok" }));
+	const source = { type: "llamacpp", provider: "llamacpp", urls: ["http://127.0.0.1:8080/v1"] };
+	const found = await mod.discover(source, llama.fetchImpl);
+	assert.equal(found.models[0].id, "llama.cpp");
+	assert.equal(found.models[0].loaded, true);
+}
+
