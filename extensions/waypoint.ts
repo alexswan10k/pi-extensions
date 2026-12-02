@@ -86,7 +86,7 @@ function renderProtocolBlock(ctx: ExtensionContext, persisted: PersistedSessionS
       ? `- Persistent Working Memory: use \`memory_store\` or \`checkpoint.memoryUpserts\` for durable facts that survive compaction (current count: see /waypoint status).\n`
       : `- Persistent Working Memory: waypoint KV is disabled in this session; use your normal memory system. \`checkpoint.memoryUpserts\` are ignored unless waypoint memory is enabled.\n`) +
     `- Session goal: if one is set, it is re-baked into every waypoint checkpoint. Manage it with \`/waypoint goal\` (opt-in; off by default).\n` +
-    `- When calling \`checkpoint\`, the user decides when your checkpoint applies, and until then your full window stays. Once applied, your \`summary\` plus the session goal and working memory ride the head of future requests. Your \`summary\` must contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
+    `- \`checkpoint\` is a standby by default: your full window stays, and it applies only if the cache goes cold or the user applies it. Checkpoints stack (\`mode: "extend"\`, default; each covers what happened since the previous one) unless you pass \`mode: "supersede"\` to replace them. Pass \`applyNow: true\` to force compaction at the end of the turn when you are done with a phase of work. Once applied, your \`summary\` plus the session goal and working memory ride the head of future requests. Your stacked summaries must together contain all active state, modified files, and next steps. The transcript file is untouched — earlier turns stay visible to the user; only your window shrinks.\n` +
     (persisted.keepAwakeMinutes > 0 || persisted.idleCompactMinutes > 0
       ? `- Local cache has no TTL — other local sessions evict it within ~10-15m of silence and a bust re-reads the whole prefix. So never sleep on a fat prefix: \`wake_defer\` auto-compacts first when the prefix is 25k+ (or 5k+ above the post-compact floor, if larger) — one planned bust, then it holds the full deferral (any duration; 0 clears); below that, deferral is cheap. If you want to CONTINUE after shrinking, call \`checkpoint\` (continueAfter: true) before \`wake_defer\`.\n`
       : "")
@@ -123,8 +123,9 @@ interface PersistedSessionState {
   // Durable across restarts so a restart cannot escape the grace lock or lose a
   // queued checkpoint. Ephemeral execution flags (isBusy/isCompacting) are NOT here.
   pendingCompaction: PendingCompaction | null;
-  proposals: Proposal[]; // checkpoints proposed by the agent; applied only when user/policy decides
-  policy: "ask" | "cold" | "always"; // cold (default): watch TTFT before next turn, apply+retry if late; ask: user decides; always: apply at turn end
+  // Checkpoints proposed by the agent (a stack). One behaviour, no policy: they apply when the
+  // cache goes cold (TTFT watch on the next turn), when the agent passes applyNow, or on the hard lock.
+  proposals: Proposal[];
   cut: CutCheckpoint | null;
   overBudgetTurns: number;
   idleCompactWarned: boolean;
@@ -193,11 +194,11 @@ const GLOBAL_TIMER_KEY = "__pi_waypoint_timer_v1__";
 // Waypoint's own steering messages start with one of these tags. Anchored, so a user who types the name mid-sentence is still an incoming message.
 const WAYPOINT_POKE = /^\s*<(settle_compact_poke|waypoint_resume|force_compact|keep_awake_tick)[\s>]/;
 const SETTLE_COMPACT_POKE =
-  `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents), call \`checkpoint\` with continueAfter: false now so the session can be torn down safely; otherwise do nothing.</settle_compact_poke>`;
+  `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents), call \`checkpoint\` with continueAfter: false, applyNow: true now so the session can be torn down safely; otherwise do nothing.</settle_compact_poke>`;
 
-// `/waypoint checkpoint <show|apply|dismiss|policy|now>` is the only route to checkpoint
+// `/waypoint checkpoint <show|apply|dismiss|now>` is the only route to checkpoint
 // controls. Each action dispatches to a `checkpoint:<action>` handler below.
-const CHECKPOINT_ACTIONS = new Set(["show", "apply", "dismiss", "policy", "now"]);
+const CHECKPOINT_ACTIONS = new Set(["show", "apply", "dismiss", "now"]);
 function normalizeSubcommandArgs(parts: string[]): string[] {
   if (parts[0]?.toLowerCase() === "settings") {
     const action = (parts[1] || "show").toLowerCase();
@@ -239,7 +240,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       memoryStore: true,
       pendingCompaction: null,
       proposals: [],
-      policy: "cold",
       cut: null,
       overBudgetTurns: 0,
       idleCompactWarned: false,
@@ -351,7 +351,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
             : null;
         const rawProposals = Array.isArray(raw.proposals) ? raw.proposals : raw.proposal ? [raw.proposal] : [];
         const proposals = rawProposals.map(parseProposal).filter((p): p is Proposal => !!p);
-        const policy = ["ask", "cold", "always"].includes(raw.policy) ? raw.policy : "cold";
+        // raw.policy (ask|cold|always) is obsolete and ignored: there is one behaviour now.
         const rawCut = raw.cut;
         const cut: CutCheckpoint | null =
           rawCut &&
@@ -407,7 +407,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           memoryStore: typeof raw.memoryStore === "boolean" ? raw.memoryStore : !isOrcaBot(ctx.cwd),
           pendingCompaction,
           proposals,
-          policy,
           cut,
           overBudgetTurns: Math.max(0, Math.floor(Number(raw.overBudgetTurns) || 0)),
           idleCompactWarned: Boolean(raw.idleCompactWarned ?? false),
@@ -448,7 +447,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       memoryStore: !isOrcaBot(ctx.cwd),
       pendingCompaction: null,
       proposals: [],
-      policy: "cold",
       cut: null,
       overBudgetTurns: 0,
       idleCompactWarned: false,
@@ -478,7 +476,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // <cwd>/.pi/waypoint.json holds human-chosen settings. When it exists, its keys apply
   // at every session start and override the stored per-session values for those keys. Without
   // it, nothing changes: settings are the per-session implicit configuration.
-  const SETTINGS_KEYS = ["settle", "budget", "policy", "idleMinutes"] as const;
+  const SETTINGS_KEYS = ["settle", "budget", "idleMinutes"] as const;
+  const OBSOLETE_SETTINGS_KEYS = ["policy"]; // accepted silently so old files keep working
 
   function settingsPath(ctx: ExtensionContext): string {
     return path.join(ctx.cwd || process.cwd(), ".pi", "waypoint.json");
@@ -488,7 +487,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return {
       settle: state.persisted.settleCompact,
       budget: state.persisted.budgetTokens,
-      policy: state.persisted.policy,
       idleMinutes: state.persisted.idleCompactMinutes,
     };
   }
@@ -510,11 +508,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const values: Record<string, unknown> = {};
     for (const key of Object.keys(raw)) {
       const v = raw[key];
+      if (OBSOLETE_SETTINGS_KEYS.includes(key)) continue;
       if (!(SETTINGS_KEYS as readonly string[]).includes(key)) {
         problems.push(`unknown key "${key}" ignored`);
       } else if (key === "settle" && typeof v === "boolean") values[key] = v;
       else if (key === "budget" && (v === null || (typeof v === "number" && v >= MIN_BUDGET_TOKENS))) values[key] = v;
-      else if (key === "policy" && ["ask", "cold", "always"].includes(v)) values[key] = v;
       else if (key === "idleMinutes" && typeof v === "number" && v >= 0 && v <= 1440) values[key] = v;
       else problems.push(`bad value for "${key}" ignored`);
     }
@@ -528,7 +526,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const v = found.values;
     if ("settle" in v) state.persisted.settleCompact = v.settle as boolean;
     if ("budget" in v) state.persisted.budgetTokens = v.budget as number | null;
-    if ("policy" in v) state.persisted.policy = v.policy as "ask" | "cold" | "always";
     if ("idleMinutes" in v) state.persisted.idleCompactMinutes = v.idleMinutes as number;
     saveState(ctx);
     const notes = [`settings from ${settingsPath(ctx)} applied`, ...found.problems];
@@ -1095,12 +1092,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const { tokens, floorTokens } = getBudgetMetrics(ctx);
     const k = (n: number) => `${Math.round(n / 1000)}k`;
     const ps = proposalList();
-    const count = ps.length > 1 ? `${ps.length} checkpoints pending; latest ` : "";
-    const when =
-      state.persisted.policy === "cold"
-        ? "Before your next turn, TTFT is watched: if first token is late (cache likely cold/reloaded), pending checkpoints are rolled into one summary, applied, and the turn retried compacted; fast first token leaves them proposed."
-        : "Nothing is applied until you decide.";
-    return `${count}Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${when} /waypoint checkpoint apply to compact now, checkpoint dismiss to drop pending checkpoints, or keep working uncompacted.`;
+    const count = ps.length > 1 ? `${ps.length} checkpoints stacked; latest ` : "";
+    return `${count}Checkpoint on standby since ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. It applies on its own if the cache goes cold before a turn (late first token → compact and retry); nothing to do. Optional: /waypoint checkpoint apply | dismiss.`;
   }
 
   function propose(
@@ -1285,7 +1278,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   function armRequestWatch(ctx: ExtensionContext, event: any): void {
     clearRequestWatch();
     state.measureTtft = false;
-    if (!state.persisted.enabled || state.persisted.policy !== "cold" || !proposalList().length) return;
+    if (!state.persisted.enabled || !proposalList().length) return;
     if ((event as any)?.messageType !== "user") return;
     const prompt = typeof (event as any)?.prompt === "string" ? (event as any).prompt : "";
     if (WAYPOINT_POKE.test(prompt) && !WATCHED_POKE.test(prompt)) return;
@@ -1455,7 +1448,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         // happened) eviction into a planned shrink: compact, then rest.
         const pressureMsg =
           `<keep_awake_tick pressure="1" tokens_k="${Math.round(tokens / 1000)}" floor_k="${Math.round(floorTokens / 1000)}" history_k="${Math.round(historyTokens / 1000)}">\n` +
-          `Prefix is above the post-compact floor — assume your KV cache is evicted. checkpoint(continueAfter: false) now, then wake_defer if still waiting: sleeping on a small prefix is cheap.\n` +
+          `Prefix is above the post-compact floor — assume your KV cache is evicted. checkpoint(continueAfter: false, applyNow: true) now, then wake_defer if still waiting: sleeping on a small prefix is cheap.\n` +
           `</keep_awake_tick>`;
         const warmMsg =
           `<keep_awake_tick budget="${budgetPercent}%">\n` +
@@ -1628,7 +1621,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         summary: {
           type: "string",
           description:
-            "Comprehensive checkpoint summary of completed work, active file paths, architecture decisions, and remaining tasks. All recent turns will be wiped, so include everything needed to continue.",
+            "Checkpoint summary of completed work, active file paths, architecture decisions, and remaining tasks. Everything before this point is wiped when it applies, so together with any still-pending checkpoints it extends, it must hold everything needed to continue (an already-applied checkpoint is replaced, so carry forward what still matters from it).",
         },
         keepFirstTurns: {
           type: "number",
@@ -1646,9 +1639,14 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         },
         mode: {
           type: "string",
-          enum: ["supersede", "extend"],
+          enum: ["extend", "supersede"],
           description:
-            "supersede (default): replace pending checkpoints with this one. extend: keep prior pending checkpoints and add this one; when compaction applies, pending checkpoints are rolled into one summary and the latest snapshot defines the cut boundary.",
+            "extend (default): stack this checkpoint on top of any still-pending ones — when compaction applies, they are rolled into one summary (oldest first) and this latest one defines the cut boundary, so each summary only needs to cover what happened since the previous checkpoint. supersede: drop all pending checkpoints and keep only this one (use when this summary covers everything, or earlier ones are now wrong).",
+        },
+        applyNow: {
+          type: "boolean",
+          description:
+            "false (default): the checkpoint is a standby — it applies only if the cache goes cold before your next turn (or the user applies it), otherwise your full window stays and later checkpoints stack. true: force compaction at the end of THIS turn regardless of cache state — use when you are done with this phase of work and the history is no longer worth carrying. No further tool calls are allowed this turn after an applyNow checkpoint.",
         },
         memoryUpserts: {
           type: "array",
@@ -1698,9 +1696,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         memErrors.push("waypoint memory is disabled in this session; memoryUpserts/memoryDeletes ignored");
       }
 
-      const applyNow = state.forceApplyNext;
+      const applyNow = state.forceApplyNext || params.applyNow === true;
       state.forceApplyNext = false;
-      const mode = params.mode === "extend" ? "extend" : "supersede";
+      const mode = params.mode === "supersede" ? "supersede" : "extend";
       propose(
         ctx,
         {
@@ -1719,9 +1717,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         memErrors.length > 0 ? ` (Memory warnings: ${memErrors.join("; ")})` : "";
       const count = proposalList().length;
       const countNote = count > 1 ? ` (${count} pending; rolled up when applied)` : "";
+      const standby =
+        "It is NOT applied yet: your full context stays. It applies automatically only if the cache goes cold before your next turn; later checkpoints stack on it unless you pass mode: \"supersede\". Pass applyNow: true to force compaction at the end of this turn.";
       const text = applyNow
-        ? `Checkpoint queued${countNote}${errNote}. Do NOT call any more tools in this turn; conclude your response in 1 sentence so it applies at turn end.`
-        : `Checkpoint proposed${mode === "extend" ? " (extend)" : ""}${countNote}${errNote}. It is NOT applied: your full context stays until the user approves it. Keep working normally and do not assume it has applied.`;
+        ? `Checkpoint queued${countNote}${errNote}. It WILL apply at the end of this turn. Do NOT call any more tools in this turn; conclude your response in 1 sentence.`
+        : `Checkpoint proposed${mode === "supersede" ? " (superseding earlier ones)" : ""}${countNote}${errNote}. ${standby} Keep working normally and do not assume it has applied.`;
 
       return {
         content: [
@@ -1916,7 +1916,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     { value: "wake", description: "Idle nudge: `once <minutes>` (default 45m: self-compact once per idle streak) or `every <minutes>` (opt-in repeating cron) | `off` (clears deferral)" },
     { value: "settle", description: "Settle-time checkpoint proposal: `on|off|show` (off by default)" },
     { value: "settings", description: "Settings file (cross-session, opt-in): `init` writes .pi/waypoint.json from this session | `show`" },
-    { value: "checkpoint", description: "Checkpoints: `show` | `apply` | `dismiss` | `policy ask|cold|always|show` | `now`" },
+    { value: "checkpoint", description: "Checkpoints: `show` | `apply` | `dismiss` | `now`" },
     { value: "goal", description: "Manage the session goal: show | set <text> | clear | reset | here | draft" },
     { value: "help", description: "Show this help" },
   ] as const;
@@ -1999,7 +1999,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  wake once <minutes>",
       "                     DEFAULT 45m. Once per idle streak, after N minutes idle",
       "                     (and only when the prefix is over the reclaim gate), the",
-      "                     agent persists notes and checkpoint(continueAfter: false).",
+      "                     agent persists notes and checkpoint(continueAfter: false, applyNow: true).",
       "                     0 disables the nudge.",
       "  wake every <minutes>",
       "                     OPT-IN repeating cron: every N minutes idle the agent",
@@ -2017,11 +2017,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  checkpoint show    Pending checkpoint(s): when made, cache numbers, and rollup order.",
       "  checkpoint apply   Apply pending checkpoint(s) now (multiple are rolled into one summary).",
       "  checkpoint dismiss Drop pending checkpoint(s); keep working uncompacted.",
-      "  checkpoint policy ask|cold|always|show",
-      "                     cold (default): on your next real turn, watch TTFT; if first token is late",
-      "                     (cache likely cold/reloaded), abort, roll pending checkpoints into one,",
-      "                     apply, and retry compacted. Fast first token: keep proposed. ask: you decide.",
-      "                     always: apply at turn end.",
       "  checkpoint now     Ask the agent to checkpoint now and apply it at turn end.",
       "  settings init      Write .pi/waypoint.json from this session. It then applies at every session start.",
       "  settings show      Whether that file is in use, and the current values.",
@@ -2033,7 +2028,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  so Orca's own wake events stay in charge of ordinary idle activity.",
       "  Settle poke (off by default; `settle on` to enable): when a run settles, the agent is",
       "  asked to propose a checkpoint if nothing is running in the background. Nothing is applied",
-      "  until you approve it with `apply`, or the policy says so. It fires once per incoming message; if the",
+      "  unless the cache goes cold (or you `apply`). It fires once per incoming message; if the",
       "  agent declines, the 45m idle nudge still applies as a second chance.",
       "  Goal edits take effect at the NEXT compaction; `compact` applies them now.",
       "  The agent can propose goal changes via goal_set once a goal is opted into,",
@@ -2048,7 +2043,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("waypoint", {
     description:
-      "Waypoint (checkpoints are proposed, you decide when they apply; goal/wake opt-in): /waypoint help | on [here] | off | reset | status | budget <64k|tokens|off> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | checkpoint <show|apply|dismiss|policy|now>",
+      "Waypoint (agent checkpoints stack on standby and apply when the cache goes cold or the agent forces them; goal/wake opt-in): /waypoint help | on [here] | off | reset | status | budget <64k|tokens|off> | wake <once|every> <minutes> | wake off | settle <on|off|show> | goal <show|set|clear|reset|here|draft> | checkpoint <show|apply|dismiss|now>",
     getArgumentCompletions: (prefix: string) => {
       const lower = prefix.toLowerCase();
       const firstSpace = lower.indexOf(" ");
@@ -2504,7 +2499,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       if (sub === "checkpoint:usage") {
-        ctx.ui.notify("Usage: /waypoint checkpoint <show|apply|dismiss|policy <ask|cold|always|show>|now>", "warning");
+        ctx.ui.notify("Usage: /waypoint checkpoint <show|apply|dismiss|now>", "warning");
         return;
       }
 
@@ -2554,22 +2549,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         saveState(ctx);
         updateFooterStatus(ctx);
         ctx.ui.notify("Proposed checkpoint(s) dropped. Working uncompacted.", "info");
-        return;
-      }
-
-      if (sub === "checkpoint:policy") {
-        const mode = (parts[1] || "show").toLowerCase();
-        if (["ask", "cold", "always"].includes(mode)) {
-          state.persisted.policy = mode as "ask" | "cold" | "always";
-          saveState(ctx);
-          ctx.ui.notify(`Checkpoint policy: ${mode}.`, "info");
-          return;
-        }
-        if (mode === "show") {
-          ctx.ui.notify(`Checkpoint policy: ${state.persisted.policy}.`, "info");
-          return;
-        }
-        ctx.ui.notify("Usage: /waypoint checkpoint policy <ask|cold|always|show>", "warning");
         return;
       }
 
@@ -2818,13 +2797,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return { messages: [checkpoint, ...collapseRetriedPrompts(msgs)] };
   });
 
-  // Apply pending checkpoints on outgoing request when explicitly requested/policy requires.
+  // Apply pending checkpoints on the outgoing request when forced (applyNow / checkpoint now / hard lock).
   pi.on("context_with_system", async (event: any, ctx: ExtensionContext) => {
     if (!state.persisted.enabled || !proposalList().length) return;
     const p = latestProposal();
     if (!p) return;
     const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
-    const shouldApply = p.applyOnProposal || hardLimit || state.persisted.policy === "always";
+    const shouldApply = p.applyOnProposal || hardLimit;
     if (!shouldApply) return;
     const messages: any[] = Array.isArray(event?.messages) ? event.messages : [];
     const out = cutForRequest(ctx, messages);
@@ -2849,7 +2828,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const p = latestProposal();
     if (p) {
       const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
-      if (p.applyOnProposal || hardLimit || state.persisted.policy === "always") {
+      if (p.applyOnProposal || hardLimit) {
         if (applyProposal(ctx)) executeScheduledCompaction(ctx);
       } else if (!p.announced) {
         for (const x of ps) x.announced = true;

@@ -95,8 +95,7 @@ assert.equal(s1.readMemory().idleCompactMinutes, 45, "one idle self-compact nudg
 assert.equal(s1.readMemory().goalSeedRequested, false, "no goal by default");
 assert.ok(globalThis.__pi_waypoint_timer_v1__, "idle-nudge watchdog installed by default");
 
-// The original flow applies checkpoints at turn end. That is now an explicit policy, so phase 1 sets it.
-await s1.commands["waypoint"].handler("checkpoint policy always", s1.ctx);
+// Phase 1 checkpoints force-apply at turn end (applyNow), the agent-done path.
 await s1.commands["waypoint"].handler("on here", s1.ctx);
 await s1.commands["waypoint"].handler("budget 70k", s1.ctx);
 await s1.commands["waypoint"].handler("wake once 10", s1.ctx);
@@ -114,6 +113,7 @@ await s1.tools.checkpoint.execute("t3", {
 	summary: "daemon scaffold done; watchdog next",
 	keepFirstTurns: 0, // below the floor: must be clamped at extraction time
 	continueAfter: false,
+	applyNow: true,
 }, undefined, undefined, s1.ctx);
 
 let mem = s1.readMemory();
@@ -161,9 +161,9 @@ assert.match(statusOut, /wake once 10m/, "wake-once restored");
 assert.match(statusOut, /seeded/, "goal restored");
 assert.match(statusOut, /anchor: e3/, "anchor restored");
 
-// A restored proposal is inert: nothing is queued, so tools are not blocked
+// A restored forced (applyNow) checkpoint keeps blocking tools until it applies at turn end
 const proposalTool = await toolCall(s2, "bash");
-assert.notEqual(proposalTool?.block, true, "a restored proposal does not block tools");
+assert.equal(proposalTool?.block, true, "a restored forced checkpoint still blocks tools");
 
 // `compact` no-ops while a checkpoint is pending (its force path is asserted after agent_end)
 await s2.commands["waypoint"].handler("checkpoint now", s2.ctx);
@@ -236,21 +236,21 @@ assert.equal(approved.details?.applied, true, "approved rewrite reports applied"
 assert.equal(s2.readMemory().pinnedContext?.source, "agent", "agent rewrite persisted with source=agent");
 assert.equal(s2.readMemory().pinnedContext?.text, "AGENT MANDATE V2");
 
-await s2.tools.checkpoint.execute("t10", { summary: "checkpoint after agent rewrite", continueAfter: false }, undefined, undefined, s2.ctx);
+await s2.tools.checkpoint.execute("t10", { summary: "checkpoint after agent rewrite", continueAfter: false, applyNow: true }, undefined, undefined, s2.ctx);
 const cutB = await applyCut(s2);
 assert.match(cutB.checkpoint, /AGENT MANDATE V2/, "agent goal baked into the checkpoint");
 assert.doesNotMatch(cutB.checkpoint.split("</pinned_context>")[0], /ALWAYS RUN THE FOO TESTS/, "user override replaced by the approved agent goal");
 
 // ---- Episode C: goal clear renders the empty marker ------------------------
 await s2.commands["waypoint"].handler("goal clear", s2.ctx);
-await s2.tools.checkpoint.execute("t11", { summary: "checkpoint after clear", continueAfter: false }, undefined, undefined, s2.ctx);
+await s2.tools.checkpoint.execute("t11", { summary: "checkpoint after clear", continueAfter: false, applyNow: true }, undefined, undefined, s2.ctx);
 const cutC = await applyCut(s2);
 assert.doesNotMatch(cutC.checkpoint, /<pinned_context/, "cleared goal renders no block at all");
 
 // ---- Episode D: goal reset re-seeds from the branch -------------------------
 await s2.commands["waypoint"].handler("goal reset", s2.ctx);
 assert.equal(s2.readMemory().pinnedContext, null, "goal reset returns to unseeded state");
-await s2.tools.checkpoint.execute("t12", { summary: "checkpoint after reset", continueAfter: false }, undefined, undefined, s2.ctx);
+await s2.tools.checkpoint.execute("t12", { summary: "checkpoint after reset", continueAfter: false, applyNow: true }, undefined, undefined, s2.ctx);
 const cutD = await applyCut(s2);
 assert.match(cutD.checkpoint, /also add a watchdog/, "reset re-seeds from the branch");
 
@@ -347,9 +347,8 @@ assert.doesNotMatch(skipOut.systemPrompt, /No session goal set/, "skip disables 
 fs.writeFileSync(path.join(dir, ".pi", "memory", "sess-fail.json"), JSON.stringify({ enabled: true }));
 const s10 = boot("sess-fail");
 await s10.events.session_start({}, s10.ctx);
-await s10.commands["waypoint"].handler("checkpoint policy always", s10.ctx);
 assert.equal(s10.activeTools.includes("wake_defer"), true, "wake_defer declared with the default 45m idle nudge");
-await s10.tools.checkpoint.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false }, undefined, undefined, s10.ctx);
+await s10.tools.checkpoint.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false, applyNow: true }, undefined, undefined, s10.ctx);
 assert.equal(s10.readMemory().proposals?.[0]?.summary, "mid-flight checkpoint", "checkpoint proposed at tool time");
 await s10.events.agent_end({}, s10.ctx);
 assert.equal(s10.readMemory().pendingCompaction, null, "checkpoint applied at turn end");
@@ -410,8 +409,9 @@ assert.equal(s11.readMemory().wakeDeferredUntil, 0, "cleared again for later pha
   await s13.tools.checkpoint.execute("g2", { summary: "deliberate checkpoint: step 2 done", continueAfter: true }, undefined, undefined, s13.ctx);
   const d = await s13.tools.wake_defer.execute("g3", { minutes: 120 }, undefined, undefined, s13.ctx);
   const m13b = s13.readMemory();
-  assert.match(m13b.proposals?.[0]?.summary, /deliberate checkpoint/, "the agent's own checkpoint summary is preserved");
-  assert.equal(m13b.proposals?.[0]?.continueAfter, true, "the agent chose to continue after its shrink");
+  assert.match(m13b.proposals?.at(-1)?.summary, /deliberate checkpoint/, "the agent's own checkpoint summary is preserved (stacked latest)");
+  assert.equal(m13b.proposals?.at(-1)?.continueAfter, true, "the agent chose to continue after its shrink");
+  assert.ok(m13b.proposals.every((p) => p.applyOnProposal), "the deferral makes the whole stack apply");
   assert.ok(m13b.wakeDeferredUntil > Date.now() + 110 * 60_000, "and the deferral still holds for the full request");
   assert.equal(d.details.autoCompaction, undefined, "no second compaction overwrites the first");
 }
@@ -446,8 +446,7 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
 {
   const s = boot("sess-off");
   await s.events.session_start({}, s.ctx);
-  await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
-  await s.tools.checkpoint.execute("o1", { summary: "off/on elision", continueAfter: false }, undefined, undefined, s.ctx);
+  await s.tools.checkpoint.execute("o1", { summary: "off/on elision", continueAfter: false, applyNow: true }, undefined, undefined, s.ctx);
   await s.events.agent_end({}, s.ctx);
   const msgs = BRANCH.map((e) => e.message);
   assert.equal((await s.events.context({ messages: msgs }, s.ctx)).messages.length, 1, "active cut elides history");
@@ -584,11 +583,10 @@ assert.match(p1.systemPrompt, /auto-compacts first when the prefix is 25k\+ \(or
     const compacted = boot("sess-settle-compacted", { tokens: 30000 });
     await compacted.events.session_start({}, compacted.ctx);
     await compacted.commands["waypoint"].handler("settle on", compacted.ctx);
-    await compacted.commands["waypoint"].handler("checkpoint policy always", compacted.ctx);
     await compacted.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "work" }, compacted.ctx);
     await compacted.events.agent_settled({ aborted: false }, compacted.ctx);
     assert.equal(compacted.sent.length, 1, "settle pokes");
-    await compacted.tools.checkpoint.execute("c1", { summary: "done and compacted", continueAfter: false }, undefined, undefined, compacted.ctx);
+    await compacted.tools.checkpoint.execute("c1", { summary: "done and compacted", continueAfter: false, applyNow: true }, undefined, undefined, compacted.ctx);
     await compacted.events.agent_end({}, compacted.ctx);
     assert.equal(compacted.readMemory().settleCompacted, true, "compaction recorded for this cycle");
     await compacted.events.agent_settled({ aborted: false }, compacted.ctx);
@@ -634,15 +632,13 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
   await pr.events.session_start({}, pr.ctx);
   await pr.events.before_agent_start({ systemPrompt: "base" }, pr.ctx);
 
-  // the default policy is cold: nothing is cut at turn end, the cache is probed before the next turn
-  assert.equal(pr.readMemory().policy, "cold", "policy defaults to cold");
-  await pr.commands["waypoint"].handler("checkpoint policy ask", pr.ctx); // this phase exercises the user-decides path
+  // a standby checkpoint is not cut at turn end; the cache is probed before the next turn
   await pr.tools.checkpoint.execute("p1", { summary: "proposal summary", continueAfter: false }, undefined, undefined, pr.ctx);
   await pr.events.agent_end({}, pr.ctx);
-  assert.equal(pr.readMemory().cut, null, "ask: no cut is applied at turn end");
+  assert.equal(pr.readMemory().cut, null, "standby: no cut is applied at turn end");
   assert.equal(pr.readMemory().proposals?.[0]?.summary, "proposal summary", "the proposal waits");
-  assert.equal(await pr.events.context({ messages: BRANCH.map((e) => e.message) }, pr.ctx), undefined, "ask: the window is unchanged");
-  assert.match(notified(pr), /Checkpoint proposed/, "the user is told a checkpoint is waiting");
+  assert.equal(await pr.events.context({ messages: BRANCH.map((e) => e.message) }, pr.ctx), undefined, "standby: the window is unchanged");
+  assert.match(notified(pr), /Checkpoint on standby/, "the user is told a checkpoint is waiting");
   assert.match(notified(pr), /Prefix 40k/, "the decision shows the prefix size");
 
   // the conversation keeps going; the proposal still cuts at the point it was made
@@ -682,6 +678,39 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
   assert.match(exCut.checkpoint, /first checkpoint/, "rollup includes first summary");
   assert.match(exCut.checkpoint, /second checkpoint/, "rollup includes second summary");
   assert.deepEqual(ex.readMemory().proposals, [], "proposals cleared after rollup apply");
+
+  // default mode stacks; supersede replaces; applyNow forces the stack at turn end
+  const st = boot("sess-stack", { branch: BRANCH.map((e) => ({ ...e })), tokens: 40000 });
+  await st.events.session_start({}, st.ctx);
+  await st.tools.checkpoint.execute("s1", { summary: "standby one", continueAfter: false }, undefined, undefined, st.ctx);
+  await st.tools.checkpoint.execute("s2", { summary: "standby two", continueAfter: false }, undefined, undefined, st.ctx);
+  assert.equal(st.readMemory().proposals.length, 2, "checkpoints stack by default");
+  await st.tools.checkpoint.execute("s3", { summary: "replacement", continueAfter: false, mode: "supersede" }, undefined, undefined, st.ctx);
+  assert.deepEqual(st.readMemory().proposals.map((p) => p.summary), ["replacement"], "supersede replaces the stack");
+  await st.events.agent_end({}, st.ctx);
+  assert.equal(st.readMemory().cut, null, "a standby does not apply at turn end");
+  await st.tools.checkpoint.execute("s4", { summary: "done with phase", continueAfter: false }, undefined, undefined, st.ctx);
+  const forced = await st.tools.checkpoint.execute("s5", { summary: "final", continueAfter: false, applyNow: true }, undefined, undefined, st.ctx);
+  assert.match(forced.content[0].text, /WILL apply at the end of this turn/, "applyNow tells the agent it applies");
+  const blocked = await st.events.tool_call({ toolName: "read" }, st.ctx);
+  assert.ok(blocked?.block, "applyNow blocks further tool calls this turn");
+  await st.events.agent_end({}, st.ctx);
+  const stCut = st.readMemory().cut;
+  assert.ok(stCut, "applyNow forces the cut at turn end");
+  assert.match(stCut.checkpoint, /replacement[\s\S]*done with phase[\s\S]*final/, "the whole stack is rolled up, oldest first");
+  assert.deepEqual(st.readMemory().proposals, [], "stack cleared after forced apply");
+
+  // obsolete policy in a legacy memory file is ignored; applyNow still applies
+  const legacyBranch = [...BRANCH.map((e) => ({ ...e })), { id: "st", type: "custom", customType: "waypoint_state", data: { enabled: true, policy: "always" } }];
+  const ak = boot("sess-legacy-policy", { branch: legacyBranch, tokens: 40000 });
+  await ak.events.session_start({}, ak.ctx);
+  await ak.tools.checkpoint.execute("a0", { summary: "standby", continueAfter: false }, undefined, undefined, ak.ctx);
+  await ak.events.agent_end({}, ak.ctx);
+  assert.equal(ak.readMemory().cut, null, "legacy policy always no longer applies standbys at turn end");
+  assert.equal(ak.readMemory().policy, undefined, "the obsolete policy is dropped from state");
+  await ak.tools.checkpoint.execute("a1", { summary: "forced", continueAfter: false, applyNow: true }, undefined, undefined, ak.ctx);
+  await ak.events.agent_end({}, ak.ctx);
+  assert.ok(ak.readMemory().cut, "applyNow applies");
 }
 
 // ---- Phase 19: cold cache is detected by TTFT on real user turns ------------
@@ -701,11 +730,10 @@ async function coldSession(id, opts = {}) {
 	const branch = BRANCH.map((e) => ({ ...e }));
 	const s = boot(id, { tokens: 40000, branch, ...opts });
 	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
 	await s.tools.checkpoint.execute(`${id}-cp`, { summary: `${id} summary`, continueAfter: false }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
 	assert.equal(s.readMemory().proposals?.length, 1, "checkpoint proposed, not applied");
-	assert.equal(s.readMemory().cut, null, "cold policy: no cut at turn end");
+	assert.equal(s.readMemory().cut, null, "standby: no cut at turn end");
 	return { s, branch };
 }
 const user = (text) => ({ role: "user", content: text });
@@ -969,8 +997,7 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	const branch = BRANCH.map((e) => ({ ...e }));
 	const s = boot("sess-stale-guards", { tokens: 60000, branch });
 	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
-	await s.tools.checkpoint.execute("g1", { summary: "guards", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.tools.checkpoint.execute("g1", { summary: "guards", continueAfter: false, applyNow: true }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
 	assert.ok(s.readMemory().cut, "applied at turn end under always");
 	assert.equal(s.readMemory().usageStaleSinceCut, true, "stale until a response to an elided request");
@@ -1004,8 +1031,7 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	try {
 		const s = boot("sess-stale-idle", { tokens: 60000 });
 		await s.events.session_start({}, s.ctx);
-		await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
-		await s.tools.checkpoint.execute("i1", { summary: "idle", continueAfter: false }, undefined, undefined, s.ctx);
+		await s.tools.checkpoint.execute("i1", { summary: "idle", continueAfter: false, applyNow: true }, undefined, undefined, s.ctx);
 		await s.events.agent_end({}, s.ctx);
 		now += 46 * 60_000;
 		await tick();
@@ -1023,8 +1049,7 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 {
 	const s = boot("sess-stale-legacy", { tokens: 70000 });
 	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
-	await s.tools.checkpoint.execute("l1", { summary: "legacy", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.tools.checkpoint.execute("l1", { summary: "legacy", continueAfter: false, applyNow: true }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
 	const branch = branches.get("sess-stale-legacy");
 	const last = [...branch].reverse().find((e) => e.customType === "waypoint_state");
@@ -1074,7 +1099,6 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	// Nothing to cut (empty history): don't abort a request a retry could not make faster.
 	const s = boot("sess-cold-nocut", { tokens: 40000, branch: [] });
 	await s.events.session_start({}, s.ctx);
-	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
 	await s.tools.checkpoint.execute("n1", { summary: "nothing", continueAfter: false }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
 	const clock = fakeClock();
@@ -1161,7 +1185,6 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	try {
 		const first = boot("sess-resume-timeout", { tokens: 40000 });
 		await first.events.session_start({}, first.ctx);
-		await first.commands["waypoint"].handler("checkpoint policy cold", first.ctx);
 		await first.tools.checkpoint.execute("r1", { summary: "resume summary", continueAfter: false }, undefined, undefined, first.ctx);
 		await first.events.agent_end({}, first.ctx);
 		clock.now += 40 * 60_000;
@@ -1223,7 +1246,7 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
   await author.events.before_agent_start({ systemPrompt: "base" }, author.ctx);
   await author.commands["waypoint"].handler("settings init", author.ctx);
   const written = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
-  assert.deepEqual(Object.keys(written).sort(), ["budget", "idleMinutes", "policy", "settle"], "init writes the four settings");
+  assert.deepEqual(Object.keys(written).sort(), ["budget", "idleMinutes", "settle"], "init writes the three settings");
   await author.commands["waypoint"].handler("settings init", author.ctx);
   assert.match(notified(author), /already exists/, "init never overwrites an existing file");
 
@@ -1233,7 +1256,7 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
   await later.events.session_start({}, later.ctx);
   await later.events.before_agent_start({ systemPrompt: "base" }, later.ctx);
   assert.equal(later.readMemory().settleCompact, true, "file applies settle");
-  assert.equal(later.readMemory().policy, "cold", "file applies policy");
+  assert.equal(later.readMemory().policy, undefined, "obsolete policy key is ignored");
   assert.equal(later.readMemory().budgetTokens, 64000, "file applies budget");
   assert.equal(later.readMemory().idleCompactMinutes, 0, "file applies idle minutes");
   assert.match(notified(later), /settings from .* applied/, "the session says the file was applied");
@@ -1245,6 +1268,7 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
   assert.equal(messy.readMemory().budgetTokens ?? null, 64000, "valid key applies");
   assert.match(notified(messy), /bad value for "settle"/, "bad value is reported");
   assert.match(notified(messy), /unknown key "bogus"/, "unknown key is reported");
+  assert.doesNotMatch(notified(messy), /"policy"/, "obsolete policy key is ignored silently");
 
   await messy.commands["waypoint"].handler("settings show", messy.ctx);
   assert.match(notified(messy), /Settings file in use/, "show reports the file in use");
