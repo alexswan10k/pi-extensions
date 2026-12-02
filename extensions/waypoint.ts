@@ -192,7 +192,7 @@ const GLOBAL_TIMER_KEY = "__pi_waypoint_timer_v1__";
 // Waypoint's own steering messages start with one of these tags. Anchored, so a user who types the name mid-sentence is still an incoming message.
 const WAYPOINT_POKE = /^\s*<(settle_compact_poke|waypoint_resume|force_compact|keep_awake_tick)[\s>]/;
 const SETTLE_COMPACT_POKE =
-  `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents), call \`checkpoint\` with continueAfter: false, applyNow: true now so the session can be torn down safely; otherwise do nothing.</settle_compact_poke>`;
+  `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents) and your working state is not already saved, save it with \`checkpoint\` (continueAfter: false). Leave applyNow unset: the checkpoint stays on standby and is only applied when it is needed. Otherwise do nothing.</settle_compact_poke>`;
 
 // `/waypoint checkpoint <show|apply|dismiss|now>` is the only route to checkpoint
 // controls. Each action dispatches to a `checkpoint:<action>` handler below.
@@ -1101,7 +1101,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     ctx: ExtensionContext,
     job: PendingCompaction,
     applyOnProposal: boolean,
-    mode: "extend" | "supersede" = "supersede",
+    mode: "extend" | "supersede" = "extend",
   ): void {
     const { tokens, floorTokens } = getBudgetMetrics(ctx);
     const p: Proposal = {
@@ -1449,7 +1449,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         // happened) eviction into a planned shrink: compact, then rest.
         const pressureMsg =
           `<keep_awake_tick pressure="1" tokens_k="${Math.round(tokens / 1000)}" floor_k="${Math.round(floorTokens / 1000)}" history_k="${Math.round(historyTokens / 1000)}">\n` +
-          `Prefix is above the post-compact floor — assume your KV cache is evicted. checkpoint(continueAfter: false, applyNow: true) now, then wake_defer if still waiting: sleeping on a small prefix is cheap.\n` +
+          `Prefix is above the post-compact floor — assume your KV cache is evicted. Save your state with checkpoint(continueAfter: false) (standby; leave applyNow unset), then wake_defer if still waiting: the prefix is compacted when the deferral needs it.\n` +
           `</keep_awake_tick>`;
         const warmMsg =
           `<keep_awake_tick budget="${budgetPercent}%">\n` +
@@ -1642,7 +1642,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           type: "string",
           enum: ["extend", "supersede"],
           description:
-            "extend (default): stack this checkpoint on top of any still-pending ones — when compaction applies, they are rolled into one summary (oldest first) and this latest one defines the cut boundary, so each summary only needs to cover what happened since the previous checkpoint. supersede: drop all pending checkpoints and keep only this one (use when this summary covers everything, or earlier ones are now wrong).",
+            "extend (default): stack this checkpoint on top of any still-pending ones — when compaction applies, they are rolled into one summary (oldest first) and this latest one defines the cut boundary, so each summary only needs to cover what happened since the previous checkpoint. supersede (opt-in, rare): drop all pending checkpoints and keep only this one. Use only when an earlier pending checkpoint is now wrong, i.e. you are contradicting it and need a clean slate; never just because this summary is bigger.",
         },
         applyNow: {
           type: "boolean",
@@ -2001,7 +2001,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  wake once <minutes>",
       "                     DEFAULT 45m. Once per idle streak, after N minutes idle",
       "                     (and only when the prefix is over the reclaim gate), the",
-      "                     agent persists notes and checkpoint(continueAfter: false, applyNow: true).",
+      "                     agent persists notes and saves a standby checkpoint(continueAfter: false; applyNow unset).",
       "                     0 disables the nudge.",
       "  wake every <minutes>",
       "                     OPT-IN repeating cron: every N minutes idle the agent",
@@ -2029,7 +2029,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  and only when the prefix is worth reclaiming). `wake every` is opt-in,",
       "  so Orca's own wake events stay in charge of ordinary idle activity.",
       "  Settle poke (off by default; `settle on` to enable): when a run settles, the agent is",
-      "  asked to checkpoint with applyNow if nothing is running in the background, so the",
+      "  asked to save a standby checkpoint (applyNow unset) if nothing is running in the background, so the",
       "  session rests on a small prefix. It fires once per incoming message; if the",
       "  agent declines, the 45m idle nudge still applies as a second chance.",
       "  Goal edits take effect at the NEXT compaction; `checkpoint now` applies them now.",
