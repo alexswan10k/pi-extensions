@@ -684,7 +684,7 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
   assert.deepEqual(ex.readMemory().proposals, [], "proposals cleared after rollup apply");
 }
 
-// ---- Phase 19: cold cache is detected by real request latency, not probes ----
+// ---- Phase 19: cold cache is detected by TTFT on real user turns ------------
 {
 	const branch = BRANCH.map((e) => ({ ...e }));
 	const s = boot("sess-cold-timeout", { tokens: 40000, branch });
@@ -704,12 +704,12 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
 	globalThis.clearTimeout = (id) => { if (timers[id]) timers[id].cleared = true; };
 	try {
 		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
-		assert.equal(timers[0]?.ms, 20000, "default cold-cache timeout is 20s with no prefill stats");
-		now += 20001;
+		assert.equal(timers[0]?.ms, 10000, "default cold-cache TTFT floor is 10s with no prefill stats");
+		now += 10001;
 		timers[0].fn();
-		assert.equal(s.abortCalls.length, 1, "slow request is aborted");
+		assert.equal(s.abortCalls.length, 1, "slow TTFT request is aborted");
 		assert.ok(s.readMemory().proposals?.[0]?.applyOnProposal, "proposals marked for apply after timeout");
-		assert.match(notified(s), /Cache looks cold/, "timeout reported");
+		assert.match(notified(s), /no first token/i, "timeout reported as TTFT");
 		const replay = timers.find((t) => t.ms === 100 && !t.cleared);
 		assert.ok(replay, "replay scheduled");
 		replay.fn();
@@ -721,21 +721,37 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
 	}
 }
 
-// Warm path: first assistant response clears watch, no abort.
+// Warm path: first token delta clears watch, no abort.
 {
 	const branch = BRANCH.map((e) => ({ ...e }));
-	const s = boot("sess-warm-response", { tokens: 40000, branch });
+	const s = boot("sess-warm-ttft", { tokens: 40000, branch });
 	await s.events.session_start({}, s.ctx);
 	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
 	await s.tools.checkpoint.execute("w2", { summary: "summary", continueAfter: false }, undefined, undefined, s.ctx);
 	await s.events.agent_end({}, s.ctx);
-	await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
-	await s.events.message_end({ message: { role: "assistant", usage: { input: 40000, output: 1, cacheRead: 0, cacheWrite: 0 } } }, s.ctx);
-	assert.equal(s.abortCalls.length, 0, "quick response not aborted");
-	assert.equal(s.readMemory().proposals?.length, 1, "proposal retained on warm/fast response");
+	const realNow = Date.now;
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	let now = 1_000_000;
+	const timers = [];
+	Date.now = () => now;
+	globalThis.setTimeout = (fn, ms) => { const id = timers.length; timers.push({ fn, ms, cleared: false }); return id; };
+	globalThis.clearTimeout = (id) => { if (timers[id]) timers[id].cleared = true; };
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
+		now += 500;
+		await s.events.message_update({ assistantMessageEvent: { type: "text_delta", delta: "hi" } }, s.ctx);
+		assert.ok(timers[0]?.cleared, "TTFT clears the watchdog");
+		now += 20000;
+		if (timers[0] && !timers[0].cleared) timers[0].fn();
+		assert.equal(s.abortCalls.length, 0, "fast first token not aborted");
+		assert.equal(s.readMemory().proposals?.length, 1, "proposal retained on fast first token");
+	} finally {
+		Date.now = realNow; globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout;
+	}
 }
 
-// Prefill stats: observed TPS reduces/increases timeout.
+// Prefill stats: observed TTFT rate reduces/increases timeout.
 {
 	const branch = BRANCH.map((e) => ({ ...e }));
 	const s = boot("sess-prefill-tps", { tokens: 50000, branch });
@@ -751,14 +767,15 @@ clearInterval(globalThis.__pi_waypoint_timer_v1__);
 	globalThis.clearTimeout = () => {};
 	try {
 		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "a" }, s.ctx);
-		await s.events.message_end({ message: { role: "assistant", usage: { input: 50000, output: 1, cacheRead: 0, cacheWrite: 0 } } }, s.ctx);
+		now += 10000;
+		await s.events.message_update({ assistantMessageEvent: { type: "text_delta", delta: "ok" } }, s.ctx);
 		// now arm again with learned prefillTps
 		now += 12000;
 		await s.events.agent_end({}, s.ctx);
 		await s.tools.checkpoint.execute("w4", { summary: "summary2", continueAfter: false }, undefined, undefined, s.ctx);
 		await s.events.agent_end({}, s.ctx);
 		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "b" }, s.ctx);
-		assert.ok(timerMs >= 20000, "timeout has 20s floor");
+		assert.ok(timerMs >= 10000, "timeout has 10s floor");
 		assert.ok(timerMs < 120000, "timeout uses observed prefill rate");
 	} finally {
 		Date.now = realNow; globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout;

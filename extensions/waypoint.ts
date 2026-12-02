@@ -124,7 +124,7 @@ interface PersistedSessionState {
   // queued checkpoint. Ephemeral execution flags (isBusy/isCompacting) are NOT here.
   pendingCompaction: PendingCompaction | null;
   proposals: Proposal[]; // checkpoints proposed by the agent; applied only when user/policy decides
-  policy: "ask" | "cold" | "always"; // cold (default): probe the cache before the next turn, apply if cold; ask: user decides; always: apply at turn end
+  policy: "ask" | "cold" | "always"; // cold (default): watch TTFT before next turn, apply+retry if late; ask: user decides; always: apply at turn end
   cut: CutCheckpoint | null;
   overBudgetTurns: number;
   idleCompactWarned: boolean;
@@ -1037,7 +1037,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const count = ps.length > 1 ? `${ps.length} checkpoints pending; latest ` : "";
     const when =
       state.persisted.policy === "cold"
-        ? "Before your next turn the cache is probed: cold, pending checkpoints are rolled into one summary and applied; warm, the turn goes out uncompacted."
+        ? "Before your next turn, TTFT is watched: if first token is late (cache likely cold/reloaded), pending checkpoints are rolled into one summary, applied, and the turn retried compacted; fast first token leaves them proposed."
         : "Nothing is applied until you decide.";
     return `${count}Checkpoint proposed at ${clockAt(p.proposedAt)} (${agoOf(p.proposedAt)}). Prefix ${k(tokens)}, post-compact floor ${k(floorTokens)}, reclaimable ~${k(Math.max(0, tokens - floorTokens))}. ${when} /waypoint checkpoint apply to compact now, checkpoint dismiss to drop pending checkpoints, or keep working uncompacted.`;
   }
@@ -1148,19 +1148,23 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
   }
 
-  // --- Cache timing: detect cold cache by real request latency ---
-  const CACHE_TIMEOUT_MS = 20_000;
+  // --- Cold-cache detection: TTFT watch on real user turns ---
+  // If a pending checkpoint exists and the next real user request doesn't produce a
+  // first token before the TTFT budget, the cache is likely cold (model reloaded/evicted).
+  // We abort, mark checkpoints to apply, and replay the same prompt; context_with_system
+  // applies the rolled-up cut before the replayed request goes out.
+  const CACHE_TTFT_FLOOR_MS = 10_000;
   const promptTokensOf = (u: any): number => (Number(u?.input) || 0) + (Number(u?.cacheRead) || 0) + (Number(u?.cacheWrite) || 0);
   function cacheTimeoutMs(prefixTokens: number): number {
     if (state.prefillTps && state.prefillTps > 0) {
-      // Expected prefill = tokens / tps. Allow 3x + 5s overhead, min 20s.
+      // Expected prefill = tokens / tps. Allow 3x + 5s overhead, min 10s.
       const expectedMs = (prefixTokens / state.prefillTps) * 1000;
-      return Math.max(CACHE_TIMEOUT_MS, Math.ceil(expectedMs * 3 + 5_000));
+      return Math.max(CACHE_TTFT_FLOOR_MS, Math.ceil(expectedMs * 3 + 5_000));
     }
-    return CACHE_TIMEOUT_MS;
+    return CACHE_TTFT_FLOOR_MS;
   }
   function clearRequestWatch(): void {
-    if (state.requestWatchTimer) clearTimeout(state.requestWatchTimer);
+    if (state.requestWatchTimer !== null) clearTimeout(state.requestWatchTimer);
     state.requestWatchTimer = null;
     state.requestWatchArmed = false;
     state.requestStartedAt = null;
@@ -1171,6 +1175,14 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     // Exponential smoothing; keep samples plausible.
     if (sample < 100 || sample > 200_000) return;
     state.prefillTps = state.prefillTps ? state.prefillTps * 0.7 + sample * 0.3 : sample;
+  }
+  function noteFirstToken(ctx: ExtensionContext): void {
+    if (!state.requestWatchArmed) return;
+    const started = state.requestStartedAt;
+    clearRequestWatch();
+    state.cacheTimeoutReplay = null;
+    const { tokens } = getBudgetMetrics(ctx);
+    if (started) notePrefillSample(tokens, Date.now() - started);
   }
   function armRequestWatch(ctx: ExtensionContext, event: any): void {
     clearRequestWatch();
@@ -1185,13 +1197,12 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.cacheTimeoutReplay = { prompt, messageType: (event as any)?.messageType };
     state.requestWatchTimer = setTimeout(() => {
       const replay = state.cacheTimeoutReplay;
-      const started = state.requestStartedAt;
       clearRequestWatch();
       state.cacheTimeoutReplay = null;
       if (!state.persisted.enabled || !proposalList().length) return;
       const n = proposalList().length;
       ctx.ui?.notify?.(
-        `Cache looks cold (no response in ${Math.round(timeoutMs / 1000)}s). Aborting, applying ${n > 1 ? `${n} rolled-up checkpoints` : "checkpoint"}, and retrying.`,
+        `Cache looks cold (no first token in ${Math.round(timeoutMs / 1000)}s). Aborting, applying ${n > 1 ? `${n} rolled-up checkpoints` : "checkpoint"}, and retrying.`,
         "warning"
       );
       // Apply on the next outgoing request, then replay the user's prompt.
@@ -1208,7 +1219,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           }
         }, 100);
       }
-      if (started) notePrefillSample(tokens, Date.now() - started);
     }, timeoutMs);
   }
 
@@ -1851,10 +1861,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       "  checkpoint apply   Apply pending checkpoint(s) now (multiple are rolled into one summary).",
       "  checkpoint dismiss Drop pending checkpoint(s); keep working uncompacted.",
       "  checkpoint policy ask|cold|always|show",
-      "                     cold (default): before your next turn, re-send the last request's prefix",
-      "                     as a 1-token probe; apply the checkpoint only if the cache answers cold (a",
-      "                     cold cache re-reads the prefix anyway, so compacting then is cheap). Warm:",
-      "                     the turn carries on uncompacted. ask: you decide. always: apply at turn end.",
+      "                     cold (default): on your next real turn, watch TTFT; if first token is late",
+      "                     (cache likely cold/reloaded), abort, roll pending checkpoints into one,",
+      "                     apply, and retry compacted. Fast first token: keep proposed. ask: you decide.",
+      "                     always: apply at turn end.",
       "  checkpoint now     Ask the agent to checkpoint now and apply it at turn end.",
       "  settings init      Write .pi/waypoint.json from this session. It then applies at every session start.",
       "  settings show      Whether that file is in use, and the current values.",
@@ -2688,15 +2698,20 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (state.persisted.pendingCompaction) executeScheduledCompaction(ctx);
   });
 
-  pi.on("message_end", async (event: any) => {
+  pi.on("message_update", async (event: any, ctx) => {
+    if (!state.requestWatchArmed) return;
+    const t = event?.assistantMessageEvent?.type;
+    if (t === "text_delta" || t === "thinking_delta" || t === "toolcall_delta") {
+      noteFirstToken(ctx);
+    }
+  });
+
+  pi.on("message_end", async (event: any, ctx) => {
     const msg = event?.message;
     if (msg?.role !== "assistant") return;
     if (state.requestWatchArmed) {
-      const started = state.requestStartedAt;
-      clearRequestWatch();
-      state.cacheTimeoutReplay = null;
-      const pt = promptTokensOf(msg?.usage);
-      if (started) notePrefillSample(pt, Date.now() - started);
+      // No streamed delta seen (or provider doesn't emit message_update): completion counts as first response.
+      noteFirstToken(ctx);
     }
   });
 
