@@ -130,6 +130,8 @@ interface PersistedSessionState {
   idleCompactWarned: boolean;
   wakeDeferredUntil: number; // epoch ms; 0 = not deferred
   cacheFloorTokens: number; // measured post-compact prefix size (system+tools+checkpoint)
+  floorCheckpointTokens: number; // estimated size of the checkpoint inside cacheFloorTokens (0 = bootstrap)
+  usageStaleSinceCut: boolean; // a cut was applied and no response to an elided request has arrived yet
   graceTurns: number; // 2 by default; 5 for legacy files that explicitly opted in
 }
 
@@ -173,10 +175,12 @@ interface RuntimeState {
   isBusy: boolean;
   isCompacting: boolean;
   forceApplyNext: boolean; // set by /waypoint checkpoint now: the next proposal applies at turn end
-  awaitingFloorMeasurement: boolean; // measure the floor on the next request after a compaction
+  lastSentCutAt: string | null; // createdAt of the cut that elided the latest outgoing request (null: not elided)
+  lastSentTailTokens: number; // estimated tokens of the post-cut messages in that request
+  replayTimer: ReturnType<typeof setTimeout> | null;
   requestWatchTimer: ReturnType<typeof setTimeout> | null;
   requestWatchArmed: boolean;
-  cacheTimeoutReplay: { prompt?: string; messageType?: string } | null;
+  cacheTimeoutReplay: { prompt?: string; images?: any[]; messageType?: string } | null;
   warmTtftMs: number | null; // smoothed warm time-to-first-token on watched turns (never persisted)
   measureTtft: boolean; // the armed watch's first token is a warm-TTFT sample
   requestStartedAt: number | null;
@@ -241,12 +245,16 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       idleCompactWarned: false,
       wakeDeferredUntil: 0,
       cacheFloorTokens: FLOOR_BOOTSTRAP_TOKENS,
+      floorCheckpointTokens: 0,
+      usageStaleSinceCut: false,
       graceTurns: DEFAULT_GRACE_TURNS,
     },
     isBusy: false,
     isCompacting: false,
     forceApplyNext: false,
-    awaitingFloorMeasurement: false,
+    lastSentCutAt: null,
+    lastSentTailTokens: 0,
+    replayTimer: null,
     requestWatchTimer: null,
     requestWatchArmed: false,
     cacheTimeoutReplay: null,
@@ -405,6 +413,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           idleCompactWarned: Boolean(raw.idleCompactWarned ?? false),
           wakeDeferredUntil: Math.max(0, Math.floor(Number(raw.wakeDeferredUntil) || 0)),
           cacheFloorTokens: safeNum(raw.cacheFloorTokens, FLOOR_BOOTSTRAP_TOKENS, 0, 1_000_000),
+          floorCheckpointTokens: safeNum(raw.floorCheckpointTokens, 0, 0, 1_000_000),
+          // Legacy files: a cut with no flag may still be awaiting its first response — the
+          // estimate is never larger than pi's stale reading, so assuming stale is the safe side.
+          usageStaleSinceCut: typeof raw.usageStaleSinceCut === "boolean" ? raw.usageStaleSinceCut : !!cut,
           graceTurns: legacy
             ? LEGACY_GRACE_TURNS
             : safeNum(raw.graceTurns, DEFAULT_GRACE_TURNS, 1, 99),
@@ -442,6 +454,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       idleCompactWarned: false,
       wakeDeferredUntil: 0,
       cacheFloorTokens: FLOOR_BOOTSTRAP_TOKENS,
+      floorCheckpointTokens: 0,
+      usageStaleSinceCut: false,
       graceTurns: DEFAULT_GRACE_TURNS,
     };
   }
@@ -626,29 +640,46 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   // The branch's last context-visible message — used to validate that the
   // stored cut boundary still lines up with the transcript at elision time.
+  // A branch entry as the context-visible message pi projects from it (role + text), or null.
+  function entryView(e: any): { role: string; text: string; images: number } | null {
+    if (!e || typeof e !== "object") return null;
+    if (e.type === "message" && e.message) {
+      if (e.message.role === "system") return null;
+      return { role: e.message.role, text: messageSample(e.message), images: imageCount(e.message.content) };
+    }
+    if (e.type === "custom_message") return { role: "custom", text: messageSample({ content: e.content ?? [] }), images: imageCount(e.content) };
+    if (e.type === "branch_summary") return { role: "branchSummary", text: String(e.summary ?? ""), images: 0 };
+    if (e.type === "compaction") return { role: "compactionSummary", text: String(e.summary ?? ""), images: 0 };
+    return null;
+  }
+
   function anchorOfBranch(branch: any[]): { role: string; sample: string } | null {
     for (let i = branch.length - 1; i >= 0; i--) {
-      const e = branch[i];
-      if (!e || typeof e !== "object") continue;
-      let role: string | null = null;
-      let text = "";
-      if (e.type === "message" && e.message) {
-        if (e.message.role === "system") continue;
-        role = e.message.role;
-        text = messageSample(e.message);
-      } else if (e.type === "custom_message") {
-        role = "custom";
-        text = messageSample({ content: e.content ?? [] });
-      } else if (e.type === "branch_summary") {
-        role = "branchSummary";
-        text = String(e.summary ?? "");
-      } else if (e.type === "compaction") {
-        role = "compactionSummary";
-        text = String(e.summary ?? "");
-      }
-      if (role) return { role, sample: text.slice(-200) };
+      const v = entryView(branch[i]);
+      if (v) return { role: v.role, sample: v.text.slice(-200) };
     }
     return null;
+  }
+
+  // Token estimates use pi's own rule of thumb (chars / 4, images ~1200 tokens) so they
+  // compose with pi's usage figures. Only ever used for the small post-cut tail and the
+  // checkpoint, where the error is a few hundred tokens.
+  const IMAGE_TOKENS = 1200;
+  function imageCount(content: any): number {
+    return Array.isArray(content) ? content.filter((b: any) => b?.type === "image").length : 0;
+  }
+  function estimateTextTokens(text: string, images = 0): number {
+    return Math.ceil(text.length / 4) + images * IMAGE_TOKENS;
+  }
+  function estimateMessageTokens(m: any): number {
+    if (!m) return 0;
+    if (m.role === "assistant" && (m.stopReason === "aborted" || m.stopReason === "error")) return 0; // never sent
+    return estimateTextTokens(messageSample(m), imageCount(m.content));
+  }
+  function estimateMessagesTokens(ms: any[]): number {
+    let n = 0;
+    for (const m of ms) n += estimateMessageTokens(m);
+    return n;
   }
 
   function checkpointMessage(cut: CutCheckpoint) {
@@ -656,14 +687,45 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   }
 
   // --- Context Budget Accounting ---
+  // The post-compact floor for the current checkpoint: the measured system+tools head plus
+  // this checkpoint's size. Equals cacheFloorTokens once it was measured for this cut.
+  function currentFloor(): number {
+    const p = state.persisted;
+    const cut = p.cut;
+    if (!cut) return p.cacheFloorTokens;
+    const head = Math.max(0, p.cacheFloorTokens - p.floorCheckpointTokens);
+    return head + estimateTextTokens(cut.checkpoint);
+  }
+  // Context size while pi's figure is stale: pi only trusts the last response's usage, and
+  // a waypoint cut is invisible to it — until a response to an elided request arrives, pi
+  // still reports the pre-cut size. Estimate what the next request will actually carry.
+  function postCutEstimate(ctx: ExtensionContext): number | null {
+    const cut = state.persisted.cut;
+    if (!cut || !state.persisted.usageStaleSinceCut) return null;
+    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
+    const visible = branch.filter(isVisibleEntry);
+    if (visible.length < cut.prefixCount) return null; // boundary no longer lines up: pi's figure is the truth
+    let tail = 0;
+    for (const e of visible.slice(cut.prefixCount)) {
+      const v = entryView(e);
+      if (!v) continue;
+      if (v.role === "assistant" && (e.message?.stopReason === "aborted" || e.message?.stopReason === "error")) continue;
+      tail += estimateTextTokens(v.text, v.images);
+    }
+    return currentFloor() + tail;
+  }
+
   function getBudgetMetrics(ctx: ExtensionContext) {
     const usage = ctx.getContextUsage?.();
     const physicalWindow = windowOf(ctx);
     const budgetCeiling = ceilingOf(physicalWindow, state.persisted);
-    const floor = state.persisted.cacheFloorTokens;
-    // After a compaction pi reports tokens: null until the next response. Zero would hide
+    const floor = currentFloor();
+    // After a pi compaction pi reports tokens: null until the next response. Zero would hide
     // the prefix, so the post-compact floor (system + tools + checkpoint) stands in for it.
-    const tokens = usage?.tokens ?? floor;
+    const piTokens = usage?.tokens ?? floor;
+    const estimate = postCutEstimate(ctx);
+    // Never above pi's own figure: elision only ever shrinks a request.
+    const tokens = estimate !== null ? Math.min(piTokens, estimate) : piTokens;
     const budgetPercent =
       budgetCeiling > 0 ? Math.round((tokens / budgetCeiling) * 100) : 0;
 
@@ -681,10 +743,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // Pressure gate: is the current prefix meaningfully larger than the smallest
   // prefix this session can have (post-compact floor + margin)?
   function overReclaimGate(ctx: ExtensionContext): boolean {
-    const gate = Math.max(
-      PRESSURE_ABS_TOKENS,
-      state.persisted.cacheFloorTokens + RECLAIM_MARGIN_TOKENS
-    );
+    const gate = Math.max(PRESSURE_ABS_TOKENS, currentFloor() + RECLAIM_MARGIN_TOKENS);
     return getBudgetMetrics(ctx).tokens >= gate;
   }
 
@@ -1117,7 +1176,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.persisted.overBudgetTurns = 0;
     state.persisted.settleCompacted = true;
     state.persisted.idleCompactWarned = false;
-    state.awaitingFloorMeasurement = true;
+    state.persisted.usageStaleSinceCut = true; // pi's usage is pre-cut until a response to an elided request
     state.lastActiveAt = Date.now();
 
     try {
@@ -1190,23 +1249,38 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.cacheTimeoutReplay = null;
     if (started && measure) noteWarmTtft(Date.now() - started);
   }
+  function clearReplay(): void {
+    if (state.replayTimer !== null) clearTimeout(state.replayTimer);
+    state.replayTimer = null;
+  }
   /** Resend the prompt once the aborted run has wound down; a steer queued into a dying run is lost. */
-  function replayWhenIdle(ctx: ExtensionContext, prompt: string): void {
+  function replayWhenIdle(ctx: ExtensionContext, prompt: string, images?: any[]): void {
+    clearReplay();
     const deadline = Date.now() + REPLAY_MAX_WAIT_MS;
+    const content: any = images?.length ? [{ type: "text", text: prompt }, ...images] : prompt;
     const attempt = () => {
-      const idle = (ctx as any).isIdle?.();
+      state.replayTimer = null;
+      let idle: boolean | undefined;
+      try {
+        idle = (ctx as any).isIdle?.();
+      } catch {
+        return; // stale context: the session is gone
+      }
       if (idle === false && Date.now() < deadline) {
-        setTimeout(attempt, REPLAY_POLL_MS);
+        state.replayTimer = setTimeout(attempt, REPLAY_POLL_MS);
         return;
       }
-      try {
-        // Still busy at the deadline means something else started a run: queue behind it.
-        pi.sendUserMessage(prompt, { deliverAs: idle === false ? "followUp" : "steer" });
-      } catch {
+      // Still busy at the deadline means something else started a run: queue behind it.
+      const failed = () =>
         ctx.ui?.notify?.("waypoint: could not resend your message after the cold-cache abort; please send it again.", "warning");
+      try {
+        const r: any = pi.sendUserMessage(content, { deliverAs: idle === false ? "followUp" : "steer" });
+        if (r && typeof r.catch === "function") r.catch(failed); // pi's sendUserMessage is async
+      } catch {
+        failed();
       }
     };
-    setTimeout(attempt, REPLAY_POLL_MS);
+    state.replayTimer = setTimeout(attempt, REPLAY_POLL_MS);
   }
   function armRequestWatch(ctx: ExtensionContext, event: any): void {
     clearRequestWatch();
@@ -1219,7 +1293,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.requestWatchArmed = true;
     state.measureTtft = true;
     state.requestStartedAt = Date.now();
-    state.cacheTimeoutReplay = { prompt, messageType: (event as any)?.messageType };
+    const images = Array.isArray((event as any)?.images) ? (event as any).images : undefined;
+    state.cacheTimeoutReplay = { prompt, images, messageType: (event as any)?.messageType };
     state.requestWatchTimer = setTimeout(() => {
       const replay = state.cacheTimeoutReplay;
       clearRequestWatch();
@@ -1229,15 +1304,18 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const n = proposalList().length;
       // Flip compaction on now: the cut is recorded before the abort, so the retry
       // (and every request after it) goes out as [system + checkpoint + tail].
+      const before = state.persisted.cut;
       if (!applyProposal(ctx)) return;
       applyQueuedCut(ctx, state.persisted.pendingCompaction!, false);
+      const cut = state.persisted.cut;
+      if (!cut || cut === before) return; // nothing was cut: a retry would be just as slow — let it run
       ctx.ui?.notify?.(
         `Cache looks cold (no first token in ${Math.round(timeoutMs / 1000)}s). Aborted, applied ${n > 1 ? `${n} rolled-up checkpoints` : "the checkpoint"}, retrying compacted.`,
         "warning"
       );
       (ctx as any).abort?.();
       if (replay?.messageType === "user" && typeof replay.prompt === "string" && replay.prompt) {
-        replayWhenIdle(ctx, replay.prompt);
+        replayWhenIdle(ctx, replay.prompt, replay.images);
       }
     }, timeoutMs);
   }
@@ -1271,6 +1349,29 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return out;
   }
 
+  function noteElidedRequest(cut: CutCheckpoint, tail: any[]): void {
+    state.lastSentCutAt = cut.createdAt;
+    state.lastSentTailTokens = estimateMessagesTokens(tail);
+  }
+
+  // Self-calibrating floor. The first successful response to a request elided by the
+  // current cut reports the real prompt size: system + tools + checkpoint + post-cut tail.
+  // Subtracting the (small, estimated) tail leaves the floor. Until then pi's usage is
+  // stale and postCutEstimate stands in for it.
+  function measureFloorFrom(ctx: ExtensionContext, msg: any): void {
+    const cut = state.persisted.cut;
+    if (!cut || !state.persisted.usageStaleSinceCut) return;
+    if (state.lastSentCutAt !== cut.createdAt) return; // that response was to an unelided request
+    const prompt = promptTokensOf(msg?.usage);
+    if (!(prompt > 0)) return;
+    const checkpointTokens = estimateTextTokens(cut.checkpoint);
+    state.persisted.cacheFloorTokens = Math.max(checkpointTokens, prompt - state.lastSentTailTokens);
+    state.persisted.floorCheckpointTokens = checkpointTokens;
+    state.persisted.usageStaleSinceCut = false;
+    if (state.persisted.enabled) saveState(ctx);
+  }
+  const promptTokensOf = (u: any): number => (Number(u?.input) || 0) + (Number(u?.cacheRead) || 0) + (Number(u?.cacheWrite) || 0);
+
   // Apply pending checkpoints to the request about to go out. Pending checkpoints are rolled
   // into one summary; the latest snapshot defines the cut boundary. Returns messages to send.
   function cutForRequest(ctx: ExtensionContext, messages: any[]): { messages: any[]; rolledUp: number } | undefined {
@@ -1293,7 +1394,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was not applied and the history is sent in full.", "warning");
       return undefined;
     }
-    return { messages: [...head, checkpointMessage(cut), ...collapseRetriedPrompts(body.slice(cut.prefixCount))], rolledUp };
+    const tail = collapseRetriedPrompts(body.slice(cut.prefixCount));
+    noteElidedRequest(cut, tail);
+    return { messages: [...head, checkpointMessage(cut), ...tail], rolledUp };
   }
 
   // Execute queued checkpoint as soon as the agent turn settles
@@ -2511,7 +2614,17 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     // A different model means a different system+tools head — the measured floor
     // is stale. Reset to bootstrap; it re-calibrates on the next compaction.
     state.persisted.cacheFloorTokens = FLOOR_BOOTSTRAP_TOKENS;
+    state.persisted.floorCheckpointTokens = 0;
     if (state.persisted.enabled) saveState(ctx);
+  });
+
+  // Timers belong to this session instance: a /reload, switch or exit must not let them
+  // fire later against stale state (abort someone else's run, resend into another session).
+  pi.on("session_shutdown", async () => {
+    clearRequestWatch();
+    clearReplay();
+    state.cacheTimeoutReplay = null;
+    state.measureTtft = false;
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -2552,17 +2665,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     ) {
       state.persisted.settleNudgePending = false;
       state.persisted.settleCompacted = false;
-    }
-
-    // Self-calibrating floor: the first request after a compaction measures the
-    // smallest prefix this session can have (system + tools + checkpoint).
-    if (state.awaitingFloorMeasurement) {
-      state.awaitingFloorMeasurement = false;
-      const n = ctx.getContextUsage?.()?.tokens ?? 0;
-      if (n > 0 && state.persisted.enabled) {
-        state.persisted.cacheFloorTokens = n;
-        saveState(ctx);
-      }
     }
 
     if (!state.persisted.enabled) return;
@@ -2686,6 +2788,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (!state.persisted.enabled) return;
     const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
     state.contextBody = msgs; // the transcript before this hook elides it, for a cut applied later in this request
+    state.lastSentCutAt = null;
     const cut = state.persisted.cut;
     if (!cut) {
       const collapsed = collapseRetriedPrompts(msgs);
@@ -2701,7 +2804,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       messageSample(last).endsWith(cut.anchorSample);
     if (intact) {
       // Collapse after slicing: the cut's prefixCount indexes the raw transcript.
-      return { messages: [checkpointMessage(cut), ...collapseRetriedPrompts(msgs.slice(cut.prefixCount))] };
+      const tail = collapseRetriedPrompts(msgs.slice(cut.prefixCount));
+      noteElidedRequest(cut, tail);
+      return { messages: [checkpointMessage(cut), ...tail] };
     }
     const checkpoint = checkpointMessage(cut);
     state.persisted.cut = null;
@@ -2767,6 +2872,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   pi.on("message_end", async (event: any, ctx) => {
     const msg = event?.message;
     if (msg?.role !== "assistant") return;
+    // A failed attempt is not a first token: pi may auto-retry it within the same run, and
+    // the watch must keep running across the backoff. Nor is its duration a warm sample.
+    if (msg.stopReason === "error" || msg.stopReason === "aborted") return;
+    measureFloorFrom(ctx, msg);
     if (state.requestWatchArmed) {
       // No streamed delta seen (or provider doesn't emit message_update): completion counts as first response.
       noteFirstToken(ctx);

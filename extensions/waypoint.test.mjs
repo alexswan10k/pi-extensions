@@ -922,6 +922,193 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	}
 }
 
+// ---- Phase 19d: context accounting right after a cut ------------------------
+// pi only trusts the last response's usage and cannot see waypoint's elision, so between
+// a cut and the first response to an elided request it still reports the pre-cut size.
+{
+	// The cold retry: pi still says 95k of a 90k ceiling. Without the estimate the retried
+	// (compacted!) turn would get a CRITICAL alert and burn a grace turn.
+	const { s, branch } = await coldSession("sess-stale-retry", { tokens: 95000 });
+	s.ctx.isIdle = () => true;
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		assert.equal(s.readMemory().overBudgetTurns, 1, "control: the uncompacted turn is over budget");
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		assert.equal(s.readMemory().usageStaleSinceCut, true, "cut marks pi's usage stale");
+		assert.equal(s.readMemory().overBudgetTurns, 0, "the cut resets the grace counter");
+		clock.fire(clock.pending(50)[0]);
+		branch.push({ id: "u1", type: "message", message: user("q") });
+		branch.push({ id: "a1", type: "message", message: abortedReply() });
+		branch.push({ id: "u2", type: "message", message: user("q") });
+		const retry = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		assert.equal(retry.message, undefined, "no budget alert on the compacted retry");
+		assert.equal(s.readMemory().overBudgetTurns, 0, "no grace turn burned by a stale reading");
+		const tc = await s.events.tool_call({ toolName: "bash" }, s.ctx);
+		assert.equal(tc, undefined, "tools are not blocked on the compacted retry");
+		await s.commands["waypoint"].handler("status", s.ctx);
+		assert.doesNotMatch(s.notifyLog.at(-1), /95000/, "status shows the estimate, not pi's stale figure");
+
+		// First response to the elided request: real prompt size → floor measured, estimate retired.
+		const out = await s.events.context({ messages: branch.filter((e) => e.type === "message").map((e) => e.message) }, s.ctx);
+		assert.equal(out.messages[0].role, "compactionSummary", "request was elided");
+		await s.events.message_end({ message: { role: "assistant", stopReason: "stop", content: [], usage: { input: 1000, cacheRead: 21000, cacheWrite: 0, output: 50 } } }, s.ctx);
+		const mem = s.readMemory();
+		assert.equal(mem.usageStaleSinceCut, false, "a real response retires the estimate");
+		assert.ok(mem.cacheFloorTokens < 22000 && mem.cacheFloorTokens > 21000, `floor = prompt − post-cut tail (${mem.cacheFloorTokens})`);
+		assert.ok(mem.floorCheckpointTokens > 0, "the checkpoint's share of the floor is recorded");
+	} finally {
+		clock.restore();
+	}
+}
+
+// An aborted or errored response never measures the floor, and a response to an unelided
+// request (cut dropped, or the aborted pre-cut request) never does either.
+{
+	const branch = BRANCH.map((e) => ({ ...e }));
+	const s = boot("sess-stale-guards", { tokens: 60000, branch });
+	await s.events.session_start({}, s.ctx);
+	await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
+	await s.tools.checkpoint.execute("g1", { summary: "guards", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.events.agent_end({}, s.ctx);
+	assert.ok(s.readMemory().cut, "applied at turn end under always");
+	assert.equal(s.readMemory().usageStaleSinceCut, true, "stale until a response to an elided request");
+	const big = { input: 59000, cacheRead: 0, cacheWrite: 0, output: 10 };
+	await s.events.message_end({ message: { role: "assistant", stopReason: "stop", content: [], usage: big } }, s.ctx);
+	assert.equal(s.readMemory().usageStaleSinceCut, true, "no elided request went out yet: the response is not evidence");
+	await s.events.context({ messages: branch.filter((e) => e.type === "message").map((e) => e.message) }, s.ctx);
+	await s.events.message_end({ message: { role: "assistant", stopReason: "error", content: [], usage: big } }, s.ctx);
+	await s.events.message_end({ message: { role: "assistant", stopReason: "aborted", content: [], usage: big } }, s.ctx);
+	assert.equal(s.readMemory().usageStaleSinceCut, true, "failed responses are not evidence");
+	assert.equal(s.readMemory().cacheFloorTokens, 20000, "floor untouched by failed responses");
+
+	// survives a restart in the stale window
+	const again = boot("sess-stale-guards", { tokens: 60000 });
+	await again.events.session_start({}, again.ctx);
+	await again.commands["waypoint"].handler("status", again.ctx);
+	assert.doesNotMatch(notified(again), /60000\//, "restarted session still estimates instead of trusting pi's stale figure");
+}
+
+// The idle nudge must not fire off a stale reading: a fresh cut leaves nothing to reclaim.
+{
+	const realSetInterval = globalThis.setInterval;
+	const realClearInterval = globalThis.clearInterval;
+	const realNow = Date.now;
+	let tick = null;
+	globalThis.setInterval = (fn) => { tick = fn; return 778; };
+	globalThis.clearInterval = () => {};
+	delete globalThis.__pi_waypoint_timer_v1__;
+	let now = realNow();
+	Date.now = () => now;
+	try {
+		const s = boot("sess-stale-idle", { tokens: 60000 });
+		await s.events.session_start({}, s.ctx);
+		await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
+		await s.tools.checkpoint.execute("i1", { summary: "idle", continueAfter: false }, undefined, undefined, s.ctx);
+		await s.events.agent_end({}, s.ctx);
+		now += 46 * 60_000;
+		await tick();
+		assert.equal(s.sent.length, 0, "no shrink nudge right after a cut, whatever pi's stale usage says");
+	} finally {
+		globalThis.setInterval = realSetInterval;
+		globalThis.clearInterval = realClearInterval;
+		Date.now = realNow;
+		delete globalThis.__pi_waypoint_timer_v1__;
+	}
+}
+
+// Legacy state with a cut and no staleness flag is treated as stale (the safe side: the
+// estimate is never above pi's figure).
+{
+	const s = boot("sess-stale-legacy", { tokens: 70000 });
+	await s.events.session_start({}, s.ctx);
+	await s.commands["waypoint"].handler("checkpoint policy always", s.ctx);
+	await s.tools.checkpoint.execute("l1", { summary: "legacy", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.events.agent_end({}, s.ctx);
+	const branch = branches.get("sess-stale-legacy");
+	const last = [...branch].reverse().find((e) => e.customType === "waypoint_state");
+	delete last.data.usageStaleSinceCut;
+	delete last.data.floorCheckpointTokens;
+	const again = boot("sess-stale-legacy", { tokens: 70000 });
+	await again.events.session_start({}, again.ctx);
+	assert.equal(again.readMemory().usageStaleSinceCut ?? true, true, "legacy cut loads as stale");
+	await again.commands["waypoint"].handler("status", again.ctx);
+	assert.doesNotMatch(again.notifyLog.at(-1), /70000\//, "legacy cut uses the estimate");
+}
+
+// Hardening of the timeout path.
+{
+	// An errored attempt (e.g. a 500 that pi will auto-retry) is not a first token.
+	const { s } = await coldSession("sess-cold-error");
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		const watch = clock.pending(10000)[0];
+		clock.now += 300;
+		await s.events.message_end({ message: { role: "assistant", stopReason: "error", content: [], errorMessage: "Compute error." } }, s.ctx);
+		assert.equal(watch.cleared, false, "an error keeps the watch running across pi's retry backoff");
+		clock.now += 9800;
+		clock.fire(watch);
+		assert.equal(s.abortCalls.length, 1, "still cold at the deadline: aborted and compacted");
+	} finally {
+		clock.restore();
+	}
+}
+{
+	// Images on the prompt survive the resend.
+	const { s } = await coldSession("sess-cold-images");
+	s.ctx.isIdle = () => true;
+	const clock = fakeClock();
+	try {
+		const img = { type: "image", data: "AAAA", mimeType: "image/png" };
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "what is this", images: [img] }, s.ctx);
+		clock.fire(clock.pending(10000)[0]);
+		clock.fire(clock.pending(50)[0]);
+		assert.deepEqual(s.sent[0].msg, [{ type: "text", text: "what is this" }, img], "text and image resent together");
+	} finally {
+		clock.restore();
+	}
+}
+{
+	// Nothing to cut (empty history): don't abort a request a retry could not make faster.
+	const s = boot("sess-cold-nocut", { tokens: 40000, branch: [] });
+	await s.events.session_start({}, s.ctx);
+	await s.commands["waypoint"].handler("checkpoint policy cold", s.ctx);
+	await s.tools.checkpoint.execute("n1", { summary: "nothing", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.events.agent_end({}, s.ctx);
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		clock.fire(clock.pending(10000)[0]);
+		assert.equal(s.abortCalls.length, 0, "no cut, no abort");
+		assert.equal(clock.pending(50).length, 0, "no resend");
+	} finally {
+		clock.restore();
+	}
+}
+{
+	// /reload or exit mid-watch: the old instance's timers must never fire.
+	const { s } = await coldSession("sess-cold-shutdown");
+	s.ctx.isIdle = () => false;
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		await s.events.session_shutdown({}, s.ctx);
+		assert.equal(clock.pending().length, 0, "watch cleared on shutdown");
+		const { s: t } = await coldSession("sess-cold-shutdown2");
+		t.ctx.isIdle = () => false;
+		await t.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, t.ctx);
+		clock.fire(clock.pending(10000)[0]);
+		assert.equal(clock.pending(50).length, 1, "resend waiting for idle");
+		await t.events.session_shutdown({}, t.ctx);
+		assert.equal(clock.pending().length, 0, "pending resend cancelled on shutdown");
+		assert.equal(t.sent.length, 0, "nothing resent into a session that is gone");
+	} finally {
+		clock.restore();
+	}
+}
+
 // ---- Phase 20: the window follows the live model; a null usage reads as the floor --
 {
   // auto router: the selected model is a 16k placeholder; pi's usage window is the routed model's
