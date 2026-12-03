@@ -127,7 +127,7 @@ assert.equal(Object.keys(mem.kv).length, 2, "kv persisted");
 assert.equal(mem.memoryStore, true, "memory store on by default for non-orca sessions");
 assert.equal(mem.proposals?.[0]?.summary, "daemon scaffold done; watchdog next", "proposed checkpoint persisted");
 assert.equal(mem.proposals?.length, 1, "one proposal persisted");
-assert.equal(mem.pendingCompaction, null, "a proposal is not queued until it is applied");
+assert.equal("pendingCompaction" in mem, false, "no queued in-between state: proposals apply straight to a cut");
 assert.equal(mem.proposals?.[0]?.keepFirstTurns, 0, "raw keepFirstTurns stored; floor applies at extraction");
 
 // ---- Phase 2: fresh process resumes the same session --------------------------
@@ -193,7 +193,7 @@ assert.match(cutA.checkpoint, /ALWAYS RUN THE FOO TESTS/, "user goal baked verba
 assert.doesNotMatch(cutA.checkpoint.split("</pinned_context>")[0], /also add a watchdog/, "seed discarded after user override");
 assert.match(cutA.checkpoint, /<working_memory/, "working memory baked into the checkpoint");
 assert.match(cutA.checkpoint, /<compaction_summary>\ndaemon scaffold done/, "agent summary baked into the checkpoint");
-assert.equal(s2.readMemory().pendingCompaction, null, "checkpoint cleared after application");
+assert.equal(s2.readMemory().proposals.length, 0, "checkpoint cleared after application");
 assert.equal(s2.readMemory().overBudgetTurns, 0, "grace counter reset after checkpoint");
 assert.equal(s2.readMemory().cut.prefixCount, 3, "cut covers the three visible pre-cut messages");
 
@@ -221,8 +221,7 @@ assert.equal(unblocked?.block, undefined, "tools unblocked after checkpoint exec
 // Compact-command: user forces a checkpoint request (steer); not blocked by empty queue
 await s2.commands["waypoint"].handler("checkpoint now", s2.ctx);
 assert.match(s2.sent.at(-1).msg, /force_compact/, "compact sends a force_compact steer");
-// clear the queue bookkeeping — no checkpoint is pending right now
-assert.equal(s2.readMemory().pendingCompaction, null);
+assert.equal(s2.readMemory().proposals.length, 0, "no checkpoint is pending right now");
 
 // ---- Episode B: approve an agent goal rewrite -----------------------------
 s2.confirmQueue.push(false); // user rejects the agent's proposal
@@ -351,7 +350,7 @@ assert.equal(s10.activeTools.includes("wake_defer"), true, "wake_defer declared 
 await s10.tools.checkpoint.execute("f1", { summary: "mid-flight checkpoint", continueAfter: false, applyNow: true }, undefined, undefined, s10.ctx);
 assert.equal(s10.readMemory().proposals?.[0]?.summary, "mid-flight checkpoint", "checkpoint proposed at tool time");
 await s10.events.agent_end({}, s10.ctx);
-assert.equal(s10.readMemory().pendingCompaction, null, "checkpoint applied at turn end");
+assert.equal(s10.readMemory().proposals.length, 0, "checkpoint applied at turn end");
 assert.ok(s10.readMemory().cut, "cut boundary persisted — no pi compaction involved");
 assert.match(s10.readMemory().cut.checkpoint, /mid-flight checkpoint/, "agent summary baked into the checkpoint");
 assert.doesNotMatch(s10.readMemory().cut.checkpoint, /<pinned_context/, "no goal means no pinned_context block");
@@ -370,7 +369,7 @@ await s11.tools.wake_defer.execute("d1", { minutes: 30 }, undefined, undefined, 
 assert.ok(s11.readMemory().wakeDeferredUntil > Date.now() + 29 * 60_000, "deferral persisted");
 const d1res = await s11.tools.wake_defer.execute("d1b", { minutes: 30 }, undefined, undefined, s11.ctx);
 assert.equal(d1res.details.autoCompaction, undefined, "prefix at the floor => no auto-compaction");
-assert.equal(s11.readMemory().pendingCompaction, null, "at-floor deferral queues nothing");
+assert.equal(s11.readMemory().proposals.length, 0, "at-floor deferral queues nothing");
 assert.match(d1res.content[0].text, /Deferred 30m/, "deferral reports the requested minutes");
 await s11.commands["waypoint"].handler("status", s11.ctx);
 assert.match(notified(s11), /deferred 30m/, "status reports the deferral");
@@ -1237,23 +1236,183 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	assert.equal(s.readMemory().budgetTokens, 70000, "and survives a restart on that branch");
 }
 
+// pi persists what before_agent_start returns as a custom_message on the branch; the harness does not,
+// so tests of "told once" echo it the way pi would.
+async function echoTurn(s, ev = { systemPrompt: "base", messageType: "user", prompt: "q" }) {
+	if (ev.messageType === "user" && typeof ev.prompt === "string") s.branch.push({ type: "message", id: `u${s.branch.length}`, message: user(ev.prompt) });
+	const out = await s.events.before_agent_start(ev, s.ctx);
+	if (out?.message) s.branch.push({ type: "custom_message", id: `m${s.branch.length}`, ...out.message });
+	return out;
+}
+const echoTool = async (s, toolName = "read") => {
+	const out = await s.events.tool_result({ toolName, content: [] }, s.ctx);
+	s.branch.push({ type: "message", id: `r${s.branch.length}`, message: { role: "toolResult", toolName, content: out?.content ?? [] } });
+	return out;
+};
+const setTokens = (s, tokens) => { s.ctx.getContextUsage = () => ({ contextWindow: 100000, tokens }); };
+
 {
-	// Turn-start notices: 50% and 75% each once per crossing; the tool-result tag is emergency-only.
+	// Each budget level reaches the model once until the context shrinks, whatever the restarts.
 	const s = boot("sess-warn-tiers", { tokens: 40000, branch: [] });
 	await s.events.session_start({}, s.ctx);
 	await s.commands["waypoint"].handler("budget 70k", s.ctx); // 40k = 57%
-	const turn = () => s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
-	assert.match((await turn()).message?.content ?? "", /CONTEXT NOTICE/, "50% notice on the first crossing");
-	assert.equal((await turn()).message, undefined, "not repeated on the next turn at 57%");
-	s.ctx.getContextUsage = () => ({ contextWindow: 100000, tokens: 60000 }); // 86%
-	assert.match((await turn()).message?.content ?? "", /CONTEXT WARNING/, "75% warning on the crossing");
-	assert.equal((await turn()).message, undefined, "75% warning not repeated");
-	s.ctx.getContextUsage = () => ({ contextWindow: 100000, tokens: 60000 });
-	assert.equal(await s.events.tool_result({ toolName: "read", content: [] }, s.ctx), undefined, "no per-tool tag at 75%");
-	s.ctx.getContextUsage = () => ({ contextWindow: 100000, tokens: 75000 }); // over the 70k ceiling
-	const tagged = await s.events.tool_result({ toolName: "read", content: [] }, s.ctx);
-	assert.match(tagged?.content?.at(-1)?.text ?? "", /CRITICAL 100%/, "emergency tag at 100%");
-	assert.equal(await s.events.tool_result({ toolName: "read", content: [] }, s.ctx), undefined, "emergency tag once per turn");
+	assert.match((await echoTurn(s)).message?.content ?? "", /CONTEXT NOTICE/, "50% notice on the first crossing");
+	assert.equal((await echoTurn(s)).message, undefined, "not repeated on the next turn at 57%");
+	setTokens(s, 60000); // 86%
+	assert.match((await echoTurn(s)).message?.content ?? "", /CONTEXT WARNING/, "75% warning on the crossing");
+	assert.equal((await echoTurn(s)).message, undefined, "75% warning not repeated");
+
+	// a restart reads what was told from the branch: nothing repeats
+	const r = boot("sess-warn-tiers", { tokens: 60000 });
+	await r.events.session_start({}, r.ctx);
+	assert.equal((await echoTurn(r)).message, undefined, "a restart does not repeat the warning");
+
+	assert.equal(await echoTool(r), undefined, "no per-tool tag below 100%");
+	setTokens(r, 75000); // over the 70k ceiling, mid-run
+	assert.match((await echoTool(r))?.content?.at(-1)?.text ?? "", /CRITICAL 100%/, "a mid-run crossing of 100% is tagged");
+	assert.equal(await echoTool(r), undefined, "the tag is not repeated");
+	const first = await echoTurn(r);
+	assert.equal(first.message, undefined, "the tagged run already told 100%: the turn start stays quiet");
+	assert.equal(r.readMemory().overBudgetTurns, 1, "but the grace turn still counts");
+	assert.equal((await echoTurn(r)).message, undefined, "grace turn 2: quiet");
+	const lock = await echoTurn(r);
+	assert.match(lock.message?.content ?? "", /HARD CONTEXT LOCK/, "the lock is announced when it engages");
+	assert.equal((await echoTurn(r)).message, undefined, "the lock is announced once");
+	assert.equal((await r.events.tool_call({ toolName: "bash" }, r.ctx))?.block, true, "while tools stay locked");
+	assert.equal(await echoTool(r), undefined, "no tool tag once 100% was told");
+
+	// a cut shrinks the context: the next crossing is announced again
+	await r.tools.checkpoint.execute("w1", { summary: "shrink", continueAfter: false, applyNow: true }, undefined, undefined, r.ctx);
+	await r.events.agent_end({}, r.ctx);
+	assert.ok(r.readMemory().cut, "precondition: cut applied");
+	setTokens(r, 40000); // 57%, once pi's figure is fresh again
+	const asContext = (e) => (e.type === "custom_message" ? { role: "custom", customType: e.customType, content: e.content } : e.message);
+	const sent = await r.events.context({ messages: r.branch.filter((e) => e.type === "message" || e.type === "custom_message").map(asContext) }, r.ctx);
+	assert.equal(sent.messages[0].role, "compactionSummary", "precondition: the request is elided");
+	await r.events.message_end({ message: { role: "assistant", stopReason: "stop", content: [], usage: { input: 40000 } } }, r.ctx);
+	assert.equal(r.readMemory().usageStaleSinceCut, false, "precondition: pi's figure is fresh");
+	assert.match((await echoTurn(r)).message?.content ?? "", /CONTEXT NOTICE/, "after a cut the 50% notice is announced again");
+
+	// a fork to before the warnings were given gives them again
+	const marker = s.branch.findIndex((e) => e.type === "custom_message");
+	const fk = boot("sess-warn-fork", { tokens: 60000, branch: s.branch.slice(0, marker) });
+	await fk.events.session_start({}, fk.ctx);
+	assert.match((await echoTurn(fk)).message?.content ?? "", /CONTEXT WARNING/, "a branch that never got the warning gets it");
+}
+
+{
+	// Without a tagged run, 100% is told at the first grace turn, then quiet until the lock.
+	const s = boot("sess-grace-once", { tokens: 95000, branch: BRANCH.map((e) => ({ ...e })) });
+	await s.events.session_start({}, s.ctx);
+	assert.match((await echoTurn(s)).message?.content ?? "", /CRITICAL CONTEXT ALERT/, "first over-budget turn alerts");
+	assert.equal((await echoTurn(s)).message, undefined, "second grace turn: already told");
+	assert.match((await echoTurn(s)).message?.content ?? "", /HARD CONTEXT LOCK/, "the lock is told");
+	assert.equal(await echoTool(s), undefined, "no tool tag after the turn-start alert");
+}
+
+{
+	// /tree keeps the extension running and moves the leaf: the state follows the branch.
+	const base = BRANCH.map((e) => ({ ...e }));
+	const s = boot("sess-tree", { tokens: 1000, branch: base });
+	await s.events.session_start({}, s.ctx);
+	await s.commands["waypoint"].handler("budget 70k", s.ctx);
+	await s.tools.memory_store.execute("k1", { action: "upsert", key: "left", title: "L", body: "left branch note" }, undefined, undefined, s.ctx);
+	await s.tools.checkpoint.execute("k2", { summary: "left branch work", continueAfter: false }, undefined, undefined, s.ctx);
+	const left = [...s.branch];
+	// navigate to the fork point: the session's branch is now the base without the left-branch entries
+	s.branch.splice(BRANCH.length);
+	await s.events.session_tree({ newLeafId: "e3", oldLeafId: "x" }, s.ctx);
+	assert.notEqual(s.readMemory().budgetTokens, 70000, "precondition: no state entry here yet");
+	await s.commands["waypoint"].handler("status", s.ctx);
+	assert.doesNotMatch(s.notifyLog.at(-1), /ceiling override/, "the left branch's budget does not carry over");
+	const list = await s.tools.memory_store.execute("k3", { action: "list" }, undefined, undefined, s.ctx);
+	assert.doesNotMatch(list.content[0].text, /left branch note/, "nor its notes");
+	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
+	assert.equal(s.readMemory().proposals.length, 0, "nor its proposals, and none is written here");
+	// and back again
+	s.branch.splice(0, s.branch.length, ...left);
+	await s.events.session_tree({ newLeafId: "x", oldLeafId: "e3" }, s.ctx);
+	assert.equal(s.readMemory().budgetTokens, 70000, "returning restores the left branch's state");
+	assert.equal(s.readMemory().proposals.length, 1, "with its proposal");
+}
+
+{
+	// A forced checkpoint whose boundary does not match the outgoing request changes nothing else.
+	const branch = BRANCH.map((e) => ({ ...e }));
+	const s = boot("sess-mismatch-apply", { tokens: 95000, branch });
+	await s.events.session_start({}, s.ctx);
+	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
+	await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx);
+	assert.equal(s.readMemory().overBudgetTurns, 2, "precondition: two grace turns used");
+	await s.tools.checkpoint.execute("m1", { summary: "stale boundary", continueAfter: false, applyNow: true }, undefined, undefined, s.ctx);
+	const edited = [user("something else entirely")];
+	await s.events.context({ messages: edited }, s.ctx);
+	const out = await s.events.context_with_system({ messages: edited }, s.ctx);
+	assert.equal(out, undefined, "nothing is elided");
+	const m = s.readMemory();
+	assert.equal(m.cut, null, "no cut is recorded");
+	assert.equal(m.proposals.length, 0, "the unusable proposal is dropped");
+	assert.equal(m.overBudgetTurns, 2, "the grace count is not reset by a cut that never happened");
+	assert.equal(m.usageStaleSinceCut, false, "pi's usage is not marked stale");
+	assert.equal(s.branch.some((e) => e.customType === "waypoint_checkpoint"), false, "no checkpoint marker is written");
+}
+
+{
+	// /waypoint checkpoint now: the steer on the branch is the request, so it survives a restart.
+	const branch = BRANCH.map((e) => ({ ...e }));
+	const s = boot("sess-force", { tokens: 40000, branch });
+	await s.events.session_start({}, s.ctx);
+	await s.commands["waypoint"].handler("checkpoint now", s.ctx);
+	branch.push({ type: "message", id: "f1", message: user(s.sent.at(-1).msg) }); // pi delivers the steer
+	const r = boot("sess-force", { tokens: 40000 });
+	await r.events.session_start({}, r.ctx);
+	await r.tools.checkpoint.execute("f2", { summary: "forced", continueAfter: false }, undefined, undefined, r.ctx);
+	assert.equal(r.readMemory().proposals[0].applyOnProposal, true, "the checkpoint after the steer applies at once, across a restart");
+	branch.push({ type: "message", id: "f3", message: { role: "toolResult", toolName: "checkpoint", content: [] } });
+	await r.tools.checkpoint.execute("f4", { summary: "later", continueAfter: false }, undefined, undefined, r.ctx);
+	assert.equal(r.readMemory().proposals.at(-1).applyOnProposal, false, "one forced checkpoint per request");
+
+	const t = boot("sess-force-moved-on", { tokens: 40000, branch: [...BRANCH.map((e) => ({ ...e })), { type: "message", id: "g1", message: user("<force_compact reason=\"user\">now</force_compact>") }, { type: "message", id: "g2", message: user("actually, keep going") }] });
+	await t.events.session_start({}, t.ctx);
+	await t.tools.checkpoint.execute("g3", { summary: "own", continueAfter: false }, undefined, undefined, t.ctx);
+	assert.equal(t.readMemory().proposals[0].applyOnProposal, false, "a user message after the request retires it");
+}
+
+{
+	// The idle pressure nudge is sent once per stretch without the user, not every interval.
+	const realSetInterval = globalThis.setInterval;
+	const realClearInterval = globalThis.clearInterval;
+	const realNow = Date.now;
+	let tick = null;
+	globalThis.setInterval = (fn) => { tick = fn; return 778; };
+	globalThis.clearInterval = () => {};
+	delete globalThis.__pi_waypoint_timer_v1__;
+	let now = realNow();
+	Date.now = () => now;
+	try {
+		const s = boot("sess-idle-once", { tokens: 60000, branch: BRANCH.map((e) => ({ ...e })) });
+		await s.events.session_start({}, s.ctx);
+		await echoTurn(s, { systemPrompt: "base", messageType: "user", prompt: "work" });
+		await s.events.agent_end({}, s.ctx);
+		now += 46 * 60_000;
+		await tick();
+		assert.equal(s.sent.length, 1, "first idle stretch: nudged");
+		await echoTurn(s, { systemPrompt: "base", messageType: "user", prompt: s.sent[0].msg }); // pi delivers it; the model declines
+		await s.events.agent_end({}, s.ctx);
+		now += 46 * 60_000;
+		await tick();
+		assert.equal(s.sent.length, 1, "an ignored nudge is not repeated");
+		await echoTurn(s, { systemPrompt: "base", messageType: "user", prompt: "more work" });
+		await s.events.agent_end({}, s.ctx);
+		now += 46 * 60_000;
+		await tick();
+		assert.equal(s.sent.length, 2, "after the user writes again, the next idle stretch nudges again");
+	} finally {
+		globalThis.setInterval = realSetInterval;
+		globalThis.clearInterval = realClearInterval;
+		Date.now = realNow;
+		delete globalThis.__pi_waypoint_timer_v1__;
+	}
 }
 
 	// /reload or exit mid-watch: the old instance's timers must never fire.

@@ -25,6 +25,10 @@ const DEFAULT_IDLE_COMPACT_MINUTES = 45;
 const STATE_ENTRY = "waypoint_state";
 // Sessions written before the rename hold their state under this type. Read it so no state is lost.
 const LEGACY_STATE_ENTRY = "self_propagate_state";
+// Audit marker appended when a cut is applied. It also marks where the context last shrank:
+// "has the model been told this already?" is answered by scanning the branch after it.
+const CHECKPOINT_ENTRY = "waypoint_checkpoint";
+const CRITICAL_TAG = "[CRITICAL 100% context";
 const LEGACY_IDLE_COMPACT_MINUTES = 15;
 // Local-model cache reality: there is NO TTL — other local sessions evict this
 // session's KV cache via memory pressure, typically within 10-15m of silence, and
@@ -79,7 +83,7 @@ function renderProtocolBlock(ctx: ExtensionContext, persisted: PersistedSessionS
   const ceiling = ceilingOf(window, persisted);
   return (
     `\n\n## Waypoint & Context Protocol\n` +
-    `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (of the ${Math.round(window / 1000)}k-token model window). [Context: ...] tool tags, the footer and <waypoint_budget> alerts are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
+    `- Effective context budget: ${Math.round(ceiling / 1000)}k tokens (of the ${Math.round(window / 1000)}k-token model window). The footer, <waypoint_budget> alerts and the one-time [CRITICAL 100% context] tool tag are percentages of THIS ceiling; pi's own context bar is a percentage of the full window — never mix the two.\n` +
     (persisted.memoryStore
       ? `- Persistent Working Memory: use \`memory_store\` or \`checkpoint.memoryUpserts\` for durable facts that survive compaction (current count: see /waypoint status).\n`
       : `- Persistent Working Memory: waypoint KV is disabled in this session; use your normal memory system. \`checkpoint.memoryUpserts\` are ignored unless waypoint memory is enabled.\n`) +
@@ -118,15 +122,12 @@ interface PersistedSessionState {
   pinnedContext: PinnedContext | null; // null = no goal; seeded only when goalSeedRequested
   kv: Record<string, MemoryEntry>;
   memoryStore: boolean; // false for Orca bots by default (they have their own memory system)
-  // Durable across restarts so a restart cannot escape the grace lock or lose a
-  // queued checkpoint. Ephemeral execution flags (isBusy/isCompacting) are NOT here.
-  pendingCompaction: PendingCompaction | null;
   // Checkpoints proposed by the agent (a stack). One behaviour, no policy: they apply when the
   // cache goes cold (TTFT watch on the next turn), when the agent passes applyNow, or on the hard lock.
+  // Applying is one synchronous step from proposals to cut: there is no queued in-between state.
   proposals: Proposal[];
   cut: CutCheckpoint | null;
-  overBudgetTurns: number;
-  idleCompactWarned: boolean;
+  overBudgetTurns: number; // durable so a restart cannot escape the grace lock
   wakeDeferredUntil: number; // epoch ms; 0 = not deferred
   cacheFloorTokens: number; // measured post-compact prefix size (system+tools+checkpoint)
   floorCheckpointTokens: number; // estimated size of the checkpoint inside cacheFloorTokens (0 = bootstrap)
@@ -172,12 +173,11 @@ interface RuntimeState {
   sessionId: string;
   persisted: PersistedSessionState;
   isBusy: boolean;
-  isCompacting: boolean;
-  forceApplyNext: boolean; // set by /waypoint checkpoint now: the next proposal applies at turn end
   lastSentCutAt: string | null; // createdAt of the cut that elided the latest outgoing request (null: not elided)
   lastSentTailTokens: number; // estimated tokens of the post-cut messages in that request
-  tagTierThisTurn: number; // highest context tier (1 = 75%+, 2 = 100%) already tagged on a tool result this turn
-  budgetWarnTier: number; // highest turn-start warning already given this crossing: 1 = 50%, 2 = 75% (in-memory)
+  // In flight only: parallel tool results of one batch run before any reaches the branch. Whether
+  // the model was told is otherwise read from the branch (budgetToldRank).
+  criticalTaggedThisRun: boolean;
   replayTimer: ReturnType<typeof setTimeout> | null;
   requestWatchTimer: ReturnType<typeof setTimeout> | null;
   requestWatchArmed: boolean;
@@ -239,11 +239,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       pinnedContext: null,
       kv: {},
       memoryStore: true,
-      pendingCompaction: null,
       proposals: [],
       cut: null,
       overBudgetTurns: 0,
-      idleCompactWarned: false,
       wakeDeferredUntil: 0,
       cacheFloorTokens: FLOOR_BOOTSTRAP_TOKENS,
       floorCheckpointTokens: 0,
@@ -251,12 +249,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       graceTurns: DEFAULT_GRACE_TURNS,
     },
     isBusy: false,
-    isCompacting: false,
-    forceApplyNext: false,
     lastSentCutAt: null,
     lastSentTailTokens: 0,
-    tagTierThisTurn: 0,
-    budgetWarnTier: 0,
+    criticalTaggedThisRun: false,
     replayTimer: null,
     requestWatchTimer: null,
     requestWatchArmed: false,
@@ -321,17 +316,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (found) {
       try {
         const raw = found.raw;
-        const rawPc = raw.pendingCompaction;
-        const pendingCompaction =
-          rawPc && typeof rawPc.summary === "string" && rawPc.summary.trim()
-            ? {
-                summary: rawPc.summary,
-                keepFirstTurns: Number(rawPc.keepFirstTurns ?? 1) || 1,
-                continueAfter: Boolean(rawPc.continueAfter),
-                nextObjective:
-                  typeof rawPc.nextObjective === "string" ? rawPc.nextObjective : undefined,
-              }
-            : null;
         const parseProposal = (rawProp: any): Proposal | null =>
           rawProp && typeof rawProp.summary === "string" && rawProp.summary.trim()
             ? {
@@ -354,7 +338,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                 announced: Boolean(rawProp.announced),
               }
             : null;
-        const rawProposals = Array.isArray(raw.proposals) ? raw.proposals : raw.proposal ? [raw.proposal] : [];
+        const rawProposals: any[] = Array.isArray(raw.proposals) ? [...raw.proposals] : raw.proposal ? [raw.proposal] : [];
+        // Older state could hold a checkpoint queued for the turn end: it is a forced proposal now.
+        if (raw.pendingCompaction && typeof raw.pendingCompaction === "object") {
+          rawProposals.push({ ...raw.pendingCompaction, applyOnProposal: true, announced: true });
+        }
         const proposals = rawProposals.map(parseProposal).filter((p): p is Proposal => !!p);
         // raw.policy (ask|cold|always) is obsolete and ignored: there is one behaviour now.
         const rawCut = raw.cut;
@@ -410,11 +398,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           pinnedContext,
           kv: raw.kv && typeof raw.kv === "object" ? raw.kv : {},
           memoryStore: typeof raw.memoryStore === "boolean" ? raw.memoryStore : !isOrcaBot(ctx.cwd),
-          pendingCompaction,
           proposals,
           cut,
           overBudgetTurns: Math.max(0, Math.floor(Number(raw.overBudgetTurns) || 0)),
-          idleCompactWarned: Boolean(raw.idleCompactWarned ?? false),
           wakeDeferredUntil: Math.max(0, Math.floor(Number(raw.wakeDeferredUntil) || 0)),
           cacheFloorTokens: safeNum(raw.cacheFloorTokens, FLOOR_BOOTSTRAP_TOKENS, 0, 1_000_000),
           floorCheckpointTokens: safeNum(raw.floorCheckpointTokens, 0, 0, 1_000_000),
@@ -450,11 +436,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       pinnedContext: null,
       kv: {},
       memoryStore: !isOrcaBot(ctx.cwd),
-      pendingCompaction: null,
       proposals: [],
       cut: null,
       overBudgetTurns: 0,
-      idleCompactWarned: false,
       wakeDeferredUntil: 0,
       cacheFloorTokens: FLOOR_BOOTSTRAP_TOKENS,
       floorCheckpointTokens: 0,
@@ -525,7 +509,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   }
 
   /** Session start: the file, when present, wins for the keys it sets. */
-  function applySettingsFile(ctx: ExtensionContext): void {
+  function applySettingsFile(ctx: ExtensionContext, announce = true): void {
     const found = readSettingsFile(ctx);
     if (!found) return;
     const v = found.values;
@@ -533,6 +517,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if ("budget" in v) state.persisted.budgetTokens = v.budget as number | null;
     if ("idleMinutes" in v) state.persisted.idleCompactMinutes = v.idleMinutes as number;
     saveState(ctx);
+    if (!announce) return;
     const notes = [`settings from ${settingsPath(ctx)} applied`, ...found.problems];
     ctx.ui?.notify?.(notes.join("; "), found.problems.length ? "warning" : "info");
   }
@@ -1122,66 +1107,66 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     };
     const existing = proposalList();
     state.persisted.proposals = mode === "extend" ? [...existing, p] : [p];
-    state.persisted.pendingCompaction = null;
     saveState(ctx);
     updateFooterStatus(ctx);
   }
 
-  /** Move pending proposals into the queue as one rolled-up compaction. */
-  function applyProposal(ctx: ExtensionContext): boolean {
+  // Does a cut boundary line up with this transcript? The last message it covers must sit at
+  // the same position with the same role and text: anything else means the history changed under it.
+  function boundaryIntact(msgs: any[], b: CutSnapshot): boolean {
+    const last = b.prefixCount > 0 ? msgs[b.prefixCount - 1] : undefined;
+    return b.prefixCount > 0 && msgs.length >= b.prefixCount && !!last && last.role === b.anchorRole && messageSample(last).endsWith(b.anchorSample);
+  }
+
+  // Apply the proposals NOW as one rolled-up cut: record the cut boundary and let the `context`
+  // hook do the elision from here on. One synchronous step, so there is no queued state to persist.
+  // With `body` (the outgoing transcript), the boundary is checked first and a mismatch changes
+  // nothing but the proposals, which can never apply on this transcript. Returns the new cut, or null.
+  // No pi compaction entry is written: the transcript file stays whole; only the window shrinks.
+  function applyProposals(ctx: ExtensionContext, opts: { deliver: boolean; body?: any[] }): CutCheckpoint | null {
     const ps = proposalList();
-    if (!ps.length) return false;
-    const cut = state.persisted.cut;
+    if (!ps.length) return null;
     const latest = ps[ps.length - 1];
-    if (cut && latest.snapshot && latest.snapshot.prefixCount < cut.prefixCount) {
+    if (state.persisted.cut && latest.snapshot && latest.snapshot.prefixCount < state.persisted.cut.prefixCount) {
       // Latest proposal predates the already-applied cut: it would lose history.
       clearProposals();
       saveState(ctx);
       ctx.ui?.notify?.("Proposed checkpoint predates the one already applied, so it was dropped.", "warning");
-      return false;
+      return null;
     }
     const job: PendingCompaction = {
       summary: rollupProposalSummary(ps),
       keepFirstTurns: latest.keepFirstTurns,
       continueAfter: latest.continueAfter,
       ...(latest.nextObjective ? { nextObjective: latest.nextObjective } : {}),
-      ...(latest.snapshot ? { snapshot: latest.snapshot } : {}),
     };
+    const snap = latest.snapshot ?? branchSnapshot(ctx);
     clearProposals();
-    state.persisted.pendingCompaction = job;
-    saveState(ctx);
-    return true;
-  }
-
-  // Apply the queued checkpoint NOW: record the cut boundary and let the
-  // `context` hook do the elision from here on. No pi compaction entry is
-  // written — the transcript file stays whole; the checkpoint is persisted in
-  // .pi/memory and the window shrinks on the next request.
-  function applyQueuedCut(ctx: ExtensionContext, job: PendingCompaction, deliver = true): void {
-    const { checkpoint, kvKeys, degraded } = renderCheckpoint(ctx, job);
-
-    const snap = job.snapshot ?? branchSnapshot(ctx);
     if (!snap) {
       // Nothing to cut — an empty history. Drop the checkpoint and move on.
-      state.persisted.pendingCompaction = null;
-      state.lastActiveAt = Date.now();
       saveState(ctx);
       updateFooterStatus(ctx);
       ctx.ui?.notify?.("Self-compaction: history is empty — nothing to cut.", "info");
-      return;
+      return null;
+    }
+    if (opts.body && !boundaryIntact(opts.body, snap)) {
+      saveState(ctx);
+      updateFooterStatus(ctx);
+      ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was dropped and the history is sent in full.", "warning");
+      return null;
     }
 
+    const { checkpoint, kvKeys, degraded } = renderCheckpoint(ctx, job);
     const createdAt = new Date().toISOString();
-    state.persisted.cut = { checkpoint, prefixCount: snap.prefixCount, anchorRole: snap.anchorRole, anchorSample: snap.anchorSample, createdAt };
-    state.persisted.pendingCompaction = null;
+    const cut: CutCheckpoint = { checkpoint, prefixCount: snap.prefixCount, anchorRole: snap.anchorRole, anchorSample: snap.anchorSample, createdAt };
+    state.persisted.cut = cut;
     state.persisted.overBudgetTurns = 0;
     state.persisted.settleCompacted = true;
-    state.persisted.idleCompactWarned = false;
     state.persisted.usageStaleSinceCut = true; // pi's usage is pre-cut until a response to an elided request
     state.lastActiveAt = Date.now();
 
     try {
-      (pi as any).appendEntry?.("waypoint_checkpoint", {
+      (pi as any).appendEntry?.(CHECKPOINT_ENTRY, {
         createdAt,
         continueAfter: job.continueAfter,
         keepFirstTurns: job.keepFirstTurns,
@@ -1196,7 +1181,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
     saveState(ctx);
     updateFooterStatus(ctx);
-    if (!deliver) return; // applied in the middle of a turn: the turn itself carries on
+    if (!opts.deliver) return cut; // applied in the middle of a turn: the turn itself carries on
 
     if (job.continueAfter) {
       const resumeText =
@@ -1208,6 +1193,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     } else {
       ctx.ui?.notify?.("Self-compaction complete (agent paused).", "info");
     }
+    return cut;
   }
 
   // --- Cold-cache detection: TTFT watch on real user turns ---
@@ -1283,10 +1269,81 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     };
     state.replayTimer = setTimeout(attempt, REPLAY_POLL_MS);
   }
+  // --- What the model has already been told: read from the branch, never kept in memory ---
+  // A restart, /fork or /tree lands on a branch that carries its own answer, so every path
+  // resolves the same way, and each directive reaches the model once, not every turn.
+  function branchOf(ctx: ExtensionContext): any[] {
+    return ctx.sessionManager?.getBranch?.() ?? [];
+  }
+  const userTextOf = (e: any): string | null =>
+    e?.type === "message" && e.message?.role === "user" ? messageSample(e.message) : null;
+  // Entries since the context last shrank (the latest waypoint cut or pi compaction). Context
+  // only grows in between, so "already told at this level" holds until the next shrink.
+  function sinceLastShrink(branch: any[]): any[] {
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const e = branch[i];
+      if ((e?.type === "custom" && e.customType === CHECKPOINT_ENTRY) || e?.type === "compaction") return branch.slice(i + 1);
+    }
+    return branch;
+  }
+  // Entries since the user last wrote (waypoint's own pokes are not the user writing).
+  function sinceLastRealUser(entries: any[]): any[] {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const t = userTextOf(entries[i]);
+      if (t !== null && !WAYPOINT_POKE.test(t)) return entries.slice(i + 1);
+    }
+    return entries;
+  }
+
+  // Budget directives, ranked. A level is announced only when it is above everything already
+  // told since the last shrink: 50% once, 75% once, 100% once, the hard lock once.
+  const BUDGET_LEVELS = ["", "notice", "warning", "critical", "lock"] as const;
+  type BudgetLevel = Exclude<(typeof BUDGET_LEVELS)[number], "">;
+  const rankOfPercent = (pct: number): number => (pct >= 100 ? 3 : pct >= 75 ? 2 : pct >= 50 ? 1 : 0);
+  // The tag is always the last block of a tool result: no need to serialise whole outputs.
+  const hasCriticalTag = (content: any): boolean =>
+    Array.isArray(content) && typeof content.at(-1)?.text === "string" && content.at(-1).text.includes(CRITICAL_TAG);
+  function budgetToldRank(ctx: ExtensionContext): number {
+    let rank = 0;
+    for (const e of sinceLastShrink(branchOf(ctx))) {
+      if (e?.type === "custom_message" && e.customType === "waypoint_budget") {
+        const d = e.details ?? {};
+        const r = BUDGET_LEVELS.indexOf(d.level);
+        rank = Math.max(rank, r > 0 ? r : rankOfPercent(Number(d.budgetPercent) || 0));
+      } else if (e?.type === "message" && e.message?.role === "toolResult" && hasCriticalTag(e.message.content)) {
+        rank = Math.max(rank, 3);
+      }
+    }
+    return rank;
+  }
+
+  // The idle pressure nudge goes once per stretch without the user: if it was ignored, asking
+  // again every idle interval only re-reads a cold prefix to hear "no".
+  function pressureNudgedSinceUser(ctx: ExtensionContext): boolean {
+    return sinceLastRealUser(sinceLastShrink(branchOf(ctx))).some((e) => /^\s*<keep_awake_tick pressure="1"/.test(userTextOf(e) ?? ""));
+  }
+
+  // `/waypoint checkpoint now` steers a <force_compact> message; the next checkpoint call
+  // after it applies at once. Read back from the branch so a restart keeps the request, and a
+  // checkpoint result or a new user message after it retires it.
+  function forceCompactRequested(ctx: ExtensionContext): boolean {
+    const branch = branchOf(ctx);
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const e = branch[i];
+      if (e?.type === "custom" && e.customType === CHECKPOINT_ENTRY) return false;
+      if (e?.type === "message" && e.message?.role === "toolResult" && e.message.toolName === "checkpoint") return false;
+      const t = userTextOf(e);
+      if (t === null) continue;
+      if (/^\s*<force_compact[\s>]/.test(t)) return true;
+      if (!WAYPOINT_POKE.test(t)) return false;
+    }
+    return false;
+  }
+
   // "Once" is read from the transcript, not kept in memory: a fork or session switch that
   // no longer holds the notice gets it again, and a restored session never repeats it.
   function coldNoticeInBranch(ctx: ExtensionContext): boolean {
-    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
+    const branch = branchOf(ctx);
     const tag = "<waypoint_cache_miss>";
     return branch.some((e) => {
       if (e?.type !== "custom_message") return false;
@@ -1325,11 +1382,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const n = proposalList().length;
       // Flip compaction on now: the cut is recorded before the abort, so the retry
       // (and every request after it) goes out as [system + checkpoint + tail].
-      const before = state.persisted.cut;
-      if (!applyProposal(ctx)) return;
-      applyQueuedCut(ctx, state.persisted.pendingCompaction!, false);
-      const cut = state.persisted.cut;
-      if (!cut || cut === before) return; // nothing was cut: a retry would be just as slow — let it run
+      if (!applyProposals(ctx, { deliver: false })) return; // nothing was cut: a retry would be just as slow — let it run
       ctx.ui?.notify?.(
         `Cache looks cold (no first token in ${Math.round(timeoutMs / 1000)}s). Aborted, applied ${n > 1 ? `${n} rolled-up checkpoints` : "the checkpoint"}, retrying compacted.`,
         "warning"
@@ -1402,34 +1455,12 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       return undefined;
     }
     const rolledUp = proposalList().length;
-    if (!rolledUp || !applyProposal(ctx)) return undefined;
-    applyQueuedCut(ctx, state.persisted.pendingCompaction!, false);
-    const cut = state.persisted.cut;
-    if (!cut) return undefined;
+    const cut = rolledUp ? applyProposals(ctx, { deliver: false, body }) : null;
+    if (!cut) return undefined; // nothing changed but the proposals: the cut, grace count and floor stand
     const head = messages[0]?.role === "system" ? [messages[0]] : [];
-    const last = cut.prefixCount > 0 ? body[cut.prefixCount - 1] : undefined;
-    const intact = cut.prefixCount > 0 && body.length >= cut.prefixCount && !!last && last.role === cut.anchorRole && messageSample(last).endsWith(cut.anchorSample);
-    if (!intact) {
-      state.persisted.cut = null;
-      saveState(ctx);
-      ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was not applied and the history is sent in full.", "warning");
-      return undefined;
-    }
     const tail = collapseRetriedPrompts(body.slice(cut.prefixCount));
     noteElidedRequest(cut, tail);
     return { messages: [...head, checkpointMessage(cut), ...tail], rolledUp };
-  }
-
-  // Execute queued checkpoint as soon as the agent turn settles
-  function executeScheduledCompaction(ctx: ExtensionContext): void {
-    const job = state.persisted.pendingCompaction;
-    if (!job || state.isCompacting) return;
-    state.isCompacting = true;
-    try {
-      applyQueuedCut(ctx, job);
-    } finally {
-      state.isCompacting = false;
-    }
   }
 
   // --- Background Watchdog (idle nudge + opt-in Keep-Awake) ---
@@ -1451,9 +1482,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           !ctx ||
           !state.persisted.enabled ||
           !wakeActive() ||
-          state.isBusy ||
-          state.isCompacting ||
-          state.persisted.pendingCompaction
+          state.isBusy
         ) {
           return;
         }
@@ -1470,7 +1499,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         // A pending checkpoint already stages the shrink: asking for another one would
         // re-read the whole uncompacted prefix just to checkpoint again.
         const staged = proposalList().length > 0;
-        const pressure = !staged && overReclaimGate(ctx);
+        // Asked once since the user last wrote: an ignored nudge is not repeated every interval.
+        const pressure = !staged && overReclaimGate(ctx) && !pressureNudgedSinceUser(ctx);
 
         // Two lean message shapes; the pressure one turns the (likely already
         // happened) eviction into a planned shrink: compact, then rest.
@@ -1502,13 +1532,10 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           !staged &&
           state.persisted.idleCompactMinutes > 0 &&
           !(state.persisted.settleCompact && state.persisted.settleCompacted) &&
-          !state.persisted.idleCompactWarned &&
           idleMs >= state.persisted.idleCompactMinutes * 60_000 &&
           pressure
         ) {
-          state.persisted.idleCompactWarned = true;
           state.lastActiveAt = Date.now();
-          saveState(ctx);
           pi.sendUserMessage(pressureMsg, { deliverAs: "steer" });
         }
       } catch {
@@ -1724,8 +1751,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         memErrors.push("waypoint memory is disabled in this session; memoryUpserts/memoryDeletes ignored");
       }
 
-      const applyNow = state.forceApplyNext || params.applyNow === true;
-      state.forceApplyNext = false;
+      const applyNow = params.applyNow === true || forceCompactRequested(ctx);
       const mode = params.mode === "supersede" ? "supersede" : "extend";
       propose(
         ctx,
@@ -1892,7 +1918,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const tokens = getBudgetMetrics(ctx).tokens;
       const gateOver = overReclaimGate(ctx);
       let autoQueued = false;
-      if (mins > 0 && !state.persisted.pendingCompaction && gateOver) {
+      if (mins > 0 && gateOver) {
         const job: PendingCompaction = {
           summary:
             (typeof params.summary === "string" && params.summary.trim()) ||
@@ -1920,7 +1946,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                 ? "Deferral cleared; ticks resume on the next idle interval."
                 : autoQueued
                   ? `Checkpoint queued before sleep (prefix ${Math.round(tokens / 1000)}k; one planned cache miss, then a minimal prefix). Deferred ${mins}m until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}. Conclude now; no more tool calls.`
-                  : `Deferred ${mins}m until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}. Pass 0 to clear. ${state.persisted.pendingCompaction || proposalList().length ? "Pending checkpoint applies first; the deferral holds after." : "Prefix is at the floor; evictions are cheap, any duration is safe."}`,
+                  : `Deferred ${mins}m until ${new Date(state.persisted.wakeDeferredUntil).toISOString()}. Pass 0 to clear. ${proposalList().length ? "Pending checkpoint applies first; the deferral holds after." : "Prefix is at the floor; evictions are cheap, any duration is safe."}`,
           },
         ],
         details: {
@@ -2202,9 +2228,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         state.persisted.goalSeedRequested = false;
         state.persisted.keepAwakeMinutes = 0;
         state.persisted.idleCompactMinutes = 0;
-        state.persisted.idleCompactWarned = false;
         state.persisted.overBudgetTurns = 0;
-        state.persisted.pendingCompaction = null;
         state.persisted.wakeDeferredUntil = 0;
         saveState(ctx);
         syncToolVisibility();
@@ -2225,7 +2249,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         state.persisted.settleCompacted = false;
         state.persisted.memoryStore = !isOrcaBot(ctx.cwd);
         state.persisted.overBudgetTurns = 0;
-        state.persisted.idleCompactWarned = false;
         state.persisted.wakeDeferredUntil = 0;
         state.lastActiveAt = Date.now();
         saveState(ctx);
@@ -2284,7 +2307,6 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         if (mode === "off" || mode === "0") {
           state.persisted.keepAwakeMinutes = 0;
           state.persisted.idleCompactMinutes = 0;
-          state.persisted.idleCompactWarned = false;
           state.persisted.wakeDeferredUntil = 0;
           saveState(ctx);
           syncToolVisibility();
@@ -2467,7 +2489,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         }
 
         if (action === "draft") {
-          if (state.persisted.pendingCompaction || state.isCompacting) {
+          if (proposalList().some((p) => p.applyOnProposal)) {
             ctx.ui.notify(
               "A compaction is already queued or running — goal_set is blocked until it completes. Try again afterwards.",
               "warning"
@@ -2557,12 +2579,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           ctx.ui.notify("No checkpoint is proposed.", "info");
           return;
         }
-        for (const x of proposalList()) x.applyOnProposal = true;
-        if (!applyProposal(ctx)) return;
         if (state.isBusy) {
+          // Mid-turn: flagged to apply at the turn end (or on the next request, whichever is first).
+          for (const x of proposalList()) x.applyOnProposal = true;
+          saveState(ctx);
           ctx.ui.notify("Checkpoint will apply at the end of the current turn.", "info");
         } else {
-          executeScheduledCompaction(ctx);
+          applyProposals(ctx, { deliver: true });
         }
         return;
       }
@@ -2584,14 +2607,15 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
           ctx.ui.notify("Waypoint is disabled for this session.", "warning");
           return;
         }
-        if (state.persisted.pendingCompaction || proposalList().length || state.isCompacting) {
+        if (proposalList().length) {
           ctx.ui.notify(
             "A checkpoint is already queued or proposed — /waypoint checkpoint show to review it.",
             "info"
           );
           return;
         }
-        state.forceApplyNext = true;
+        // The steer itself is the request: the next checkpoint call after it applies at once
+        // (forceCompactRequested reads it back from the branch).
         pi.sendUserMessage(
           `<force_compact reason="user">The user ran /waypoint checkpoint now. Persist anything critical${state.persisted.memoryStore ? " via memory_store" : ""}, then call checkpoint now (continueAfter: true unless you are meant to pause) so context is cleanly checkpointed — the current pinned context will be re-baked verbatim.</force_compact>`,
           { deliverAs: "steer" }
@@ -2632,29 +2656,42 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.cacheTimeoutReplay = null;
     state.measureTtft = false;
     state.coldNoticePending = false;
-    state.forceApplyNext = false;
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  // Adopt the state of the branch now in view. Everything durable is read from the branch's newest
+  // state entry; the rest is either derived from the branch on demand or is timing that belongs to
+  // the branch left behind. Session start and /tree navigation both land here (pi replaces the
+  // extension runtime on /fork, /new, /resume and /reload, but /tree keeps it and only moves the leaf).
+  function adoptBranch(ctx: ExtensionContext, announce: boolean): void {
+    clearRequestWatch();
+    clearReplay();
     state.latestCtx = ctx;
     state.isBusy = false;
-    state.isCompacting = false; // never persisted — always false on boot
-    loadState(ctx); // restores durable state, including any queued checkpoint
-    state.coldNoticePending = false; // in-memory only: never carry a notice across sessions
-    state.forceApplyNext = false; // in-memory only: /waypoint checkpoint now is per session
-    state.budgetWarnTier = 0;
-    applySettingsFile(ctx); // a settings file, when present, is the cross-session choice
-    state.lastActiveAt = Date.now(); // idle clock restarts with the session
+    state.cacheTimeoutReplay = null;
+    state.measureTtft = false;
+    state.coldNoticePending = false;
+    state.contextBody = null;
+    state.lastSentCutAt = null;
+    state.lastSentTailTokens = 0;
+    state.criticalTaggedThisRun = false;
+    loadState(ctx);
+    applySettingsFile(ctx, announce); // a settings file, when present, is the cross-session choice
+    state.lastActiveAt = Date.now(); // idle clock restarts with the branch
     syncToolVisibility();
     ensureGlobalWatchdog();
     updateFooterStatus(ctx);
-    if (state.persisted.pendingCompaction) {
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    adoptBranch(ctx, true);
+    const ps = proposalList();
+    if (ps.some((p) => p.applyOnProposal)) {
       ctx.ui?.notify?.(
-        "Waypoint: a checkpoint checkpoint queued before the restart was restored and will run at the next turn end.",
+        "Waypoint: a checkpoint queued before the restart was restored and will apply at the next turn end.",
         "info"
       );
-        } else if (proposalList().length) {
-      const n = proposalList().length;
+    } else if (ps.length) {
+      const n = ps.length;
       ctx.ui?.notify?.(
         `Waypoint: ${n > 1 ? `${n} checkpoints` : "a checkpoint"} proposed before the restart were restored and are waiting for your decision. /waypoint checkpoint show to review it.`,
         "info"
@@ -2662,11 +2699,16 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
   });
 
+  // /tree moves the leaf without restarting the extension: without this, the branch left
+  // behind (its cut, proposals, settings, notes) would carry over and be written onto this one.
+  pi.on("session_tree", async (_event, ctx) => {
+    adoptBranch(ctx, false);
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
     state.latestCtx = ctx;
-    state.tagTierThisTurn = 0;
+    state.criticalTaggedThisRun = false;
     state.isBusy = true;
-    state.persisted.idleCompactWarned = false;
     armRequestWatch(ctx, event);
     state.lastActiveAt = Date.now();
     const prompt = (event as any)?.prompt;
@@ -2679,44 +2721,43 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       state.persisted.settleCompacted = false;
     }
 
-    if (!state.persisted.enabled) return;
-
-    const { tokens, budgetCeiling, budgetPercent, floorTokens, historyTokens } = getBudgetMetrics(ctx);
-
-    let budgetAlert: string | null = null;
-    if (budgetPercent >= 100) {
-      state.persisted.overBudgetTurns += 1;
-      const remainingGrace = Math.max(
-        0,
-        state.persisted.graceTurns - state.persisted.overBudgetTurns + 1
-      );
-      if (state.persisted.overBudgetTurns <= state.persisted.graceTurns) {
-        budgetAlert =
-          `[CRITICAL CONTEXT ALERT — 100% BUDGET REACHED (${tokens}/${budgetCeiling} tokens) — GRACE TURN ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}]\n` +
-          `You MUST wrap up your current thought and call \`checkpoint\` within ${remainingGrace} turn(s). ` +
-          `After turn ${state.persisted.graceTurns}, all tools except \`checkpoint\`${state.persisted.memoryStore ? " and \`memory_store\`" : ""} will be HARD-LOCKED.`;
-      } else {
-        budgetAlert =
-          `[HARD CONTEXT LOCK ENGAGED — GRACE PERIOD EXPIRED (${state.persisted.overBudgetTurns}/${state.persisted.graceTurns} turns over 100%)]\n` +
-          `All standard tools are now blocked. You MUST call \`checkpoint\` immediately.`;
-      }
-    } else {
-      state.persisted.overBudgetTurns = 0;
-      // Two warnings, each announced once per crossing (50%, then 75%); the 100% grace alerts above repeat.
-      const warnTier = budgetPercent >= 75 ? 2 : budgetPercent >= 50 ? 1 : 0;
-      if (warnTier === 0) state.budgetWarnTier = 0; // back under 50%: the next crossing is announced again
-      if (warnTier > state.budgetWarnTier) {
-        state.budgetWarnTier = warnTier;
-        budgetAlert =
-          warnTier === 2
-            ? `[CONTEXT WARNING: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor). ` +
-              `Reach a clean checkpoint soon and call \`checkpoint\` to free context.]`
-            : `[CONTEXT NOTICE: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor) used.]`;
-      }
+    if (!state.persisted.enabled) {
+      saveState(ctx);
+      return;
     }
 
+    const { tokens, budgetCeiling, budgetPercent, floorTokens, historyTokens } = getBudgetMetrics(ctx);
+    // Each level is announced once since the context last shrank, never every turn.
+    const told = budgetToldRank(ctx);
+
+    let level: BudgetLevel | null = null;
+    if (budgetPercent >= 100) {
+      state.persisted.overBudgetTurns += 1;
+      const locked = state.persisted.overBudgetTurns > state.persisted.graceTurns;
+      if (locked ? told < 4 : told < 3) level = locked ? "lock" : "critical";
+    } else {
+      state.persisted.overBudgetTurns = 0;
+      const r = rankOfPercent(budgetPercent);
+      if (r > told) level = r === 2 ? "warning" : "notice";
+    }
+    const usage = `${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor)`;
+    const remainingGrace = Math.max(0, state.persisted.graceTurns - state.persisted.overBudgetTurns + 1);
+    const budgetAlert: string | null =
+      level === "lock"
+        ? `[HARD CONTEXT LOCK ENGAGED — GRACE PERIOD EXPIRED (${state.persisted.overBudgetTurns}/${state.persisted.graceTurns} turns over 100%)]\n` +
+          `All standard tools are now blocked. You MUST call \`checkpoint\` immediately.`
+        : level === "critical"
+          ? `[CRITICAL CONTEXT ALERT — 100% BUDGET REACHED (${tokens}/${budgetCeiling} tokens) — GRACE TURN ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}]\n` +
+            `You MUST wrap up your current thought and call \`checkpoint\` within ${remainingGrace} turn(s). ` +
+            `After turn ${state.persisted.graceTurns}, all tools except \`checkpoint\`${state.persisted.memoryStore ? " and \`memory_store\`" : ""} will be HARD-LOCKED.`
+          : level === "warning"
+            ? `[CONTEXT WARNING: ${usage}. Reach a clean checkpoint soon and call \`checkpoint\` to free context.]`
+            : level === "notice"
+              ? `[CONTEXT NOTICE: ${usage} used.]`
+              : null;
+
     updateFooterStatus(ctx);
-    saveState(ctx); // persist overBudgetTurns / idleCompactWarned changes
+    saveState(ctx); // persist overBudgetTurns and the settle flags
 
     // The volatile budget state never enters the head — only the stable protocol
     // block (with its model-relative ceiling line) is appended to the system prompt.
@@ -2724,7 +2765,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.coldNoticePending = false;
     const blocks: string[] = [];
     if (budgetAlert) {
-      blocks.push(`<waypoint_budget level="${budgetPercent >= 100 ? "critical" : budgetPercent >= 75 ? "warning" : "notice"}">\n${budgetAlert}\n</waypoint_budget>`);
+      blocks.push(`<waypoint_budget level="${level}">\n${budgetAlert}\n</waypoint_budget>`);
     }
     if (coldNotice) {
       blocks.push(
@@ -2740,7 +2781,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
               customType: budgetAlert ? "waypoint_budget" : "waypoint_cache_miss",
               content: blocks.join("\n"),
               display: false,
-              details: { tokens, budgetCeiling, budgetPercent, coldNotice },
+              details: { tokens, budgetCeiling, budgetPercent, coldNotice, ...(level ? { level } : {}) }, // level: what budgetToldRank reads back
             },
           }
         : {}),
@@ -2752,7 +2793,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (!state.persisted.enabled) return;
 
     const memOk = event.toolName === "memory_store" && state.persisted.memoryStore;
-    if ((state.persisted.pendingCompaction || proposalList().some((p) => p.applyOnProposal)) && !memOk) {
+    if (proposalList().some((p) => p.applyOnProposal) && !memOk) {
       return {
         block: true,
         reason:
@@ -2774,17 +2815,16 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     }
   });
 
-  // Append lightweight telemetry to tool results when >= 50%
+  // A run that crosses 100% between turn starts is told once, on a tool result. Nothing below
+  // 100% is tagged, and nothing at all once the model has been told 100% since the last shrink.
   pi.on("tool_result", async (event, ctx) => {
     if (!state.persisted.enabled || event.toolName === "checkpoint") return;
-
-    // Only the emergency (100%) is tagged on tool results, once per turn. The 50% and 75%
-    // warnings are announced once per crossing at turn start, not on every tool call.
+    if (state.criticalTaggedThisRun) return;
     const { budgetPercent } = getBudgetMetrics(ctx);
-    if (budgetPercent < 100 || state.tagTierThisTurn >= 2) return;
-    state.tagTierThisTurn = 2;
+    if (budgetPercent < 100 || budgetToldRank(ctx) >= 3) return;
+    state.criticalTaggedThisRun = true;
 
-    const tag = `[CRITICAL 100% context: grace ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}. Call checkpoint now.]`;
+    const tag = `${CRITICAL_TAG}: grace ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}. Call checkpoint now.]`;
 
     const existing = Array.isArray(event.content) ? event.content : [];
     return {
@@ -2819,15 +2859,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const collapsed = collapseRetriedPrompts(msgs);
       return collapsed === msgs ? undefined : { messages: collapsed };
     }
-    const idx = cut.prefixCount - 1;
-    const last = idx >= 0 ? msgs[idx] : undefined;
-    const intact =
-      cut.prefixCount > 0 &&
-      msgs.length >= cut.prefixCount &&
-      !!last &&
-      last.role === cut.anchorRole &&
-      messageSample(last).endsWith(cut.anchorSample);
-    if (intact) {
+    if (boundaryIntact(msgs, cut)) {
       // Collapse after slicing: the cut's prefixCount indexes the raw transcript.
       const tail = collapseRetriedPrompts(msgs.slice(cut.prefixCount));
       noteElidedRequest(cut, tail);
@@ -2875,15 +2907,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (p) {
       const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
       if (p.applyOnProposal || hardLimit) {
-        if (applyProposal(ctx)) executeScheduledCompaction(ctx);
+        applyProposals(ctx, { deliver: true });
       } else if (!p.announced) {
         for (const x of ps) x.announced = true;
         saveState(ctx);
         ctx.ui?.notify?.(decisionText(ctx, p), "info");
       }
-      return;
     }
-    if (state.persisted.pendingCompaction) executeScheduledCompaction(ctx);
   });
 
   pi.on("message_update", async (event: any, ctx) => {
@@ -2912,7 +2942,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     clearRequestWatch();
     state.cacheTimeoutReplay = null;
     if (!state.persisted.enabled || !state.persisted.settleCompact) return;
-    if (event.aborted || state.isCompacting || state.persisted.pendingCompaction || proposalList().length) return;
+    if (event.aborted || proposalList().length) return;
     if (state.persisted.settleCompacted || state.persisted.settleNudgePending) return;
     state.persisted.settleNudgePending = true;
     saveState(ctx);
