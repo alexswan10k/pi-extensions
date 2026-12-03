@@ -76,7 +76,7 @@ function boot(sessionId, { tokens = 1000, branch: given, model, window, probe, c
 		const e = [...branch].reverse().find((x) => x.type === "custom" && x.customType === "waypoint_state");
 		return e ? JSON.parse(JSON.stringify(e.data)) : {};
 	};
-	return { ctx, tools, commands, events, notifyLog, sent, activeTools, memoryFile, readMemory, confirmQueue, confirmCalls, selectQueue, inputQueue, abortCalls };
+	return { ctx, tools, commands, events, notifyLog, sent, activeTools, memoryFile, readMemory, confirmQueue, confirmCalls, selectQueue, inputQueue, abortCalls, branch };
 }
 const toolCall = (s, name) => s.events.tool_call({ toolName: name }, s.ctx);
 const notified = (s) => s.notifyLog.join("\n---\n");
@@ -1112,6 +1112,114 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	}
 }
 {
+{
+	// Cold turn with no checkpoint at all: nothing to compact, so no abort and no resend.
+	// The request runs on the full history, and the next turn is told to keep checkpoints.
+	const s = boot("sess-cold-nocp", { tokens: 40000, branch: BRANCH.map((e) => ({ ...e })) });
+	await s.events.session_start({}, s.ctx);
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		assert.equal(s.abortCalls.length, 0, "no checkpoint: nothing to apply, so no abort");
+		assert.equal(s.sent.length, 0, "no resend");
+		assert.equal(s.readMemory().cut, null, "no cut");
+		await s.events.agent_end({}, s.ctx);
+
+		const next = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
+		assert.equal(next.message?.customType, "waypoint_cache_miss", "next turn carries the cache-miss notice");
+		assert.match(next.message.content, /Maintain checkpoints/, "tells the model to keep checkpoints going forward");
+		// pi persists the sent message into the transcript; that is what "already told" reads from.
+		s.branch.push({ type: "custom_message", customType: next.message.customType, content: next.message.content, display: false, id: "cm1", parentId: null });
+		const again = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "again" }, s.ctx);
+		assert.equal(again.message, undefined, "the notice is given once");
+
+		// A second cold turn with no checkpoints does not repeat it.
+		clock.now += 1000;
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "third" }, s.ctx);
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		await s.events.agent_end({}, s.ctx);
+		const later = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "fourth" }, s.ctx);
+		assert.equal(later.message, undefined, "a later cold turn does not repeat the notice");
+	} finally {
+		clock.restore();
+	}
+}
+
+{
+	// Session start drops a pending notice; a fork that no longer holds the notice gets it again.
+	const s = boot("sess-cold-restore", { tokens: 40000, branch: BRANCH.map((e) => ({ ...e })) });
+	await s.events.session_start({}, s.ctx);
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		await s.events.session_start({}, s.ctx);
+		const afterRestart = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q2" }, s.ctx);
+		assert.equal(afterRestart.message, undefined, "a session start does not carry the pending notice");
+
+		// Deliver it once, persist it, then fork back to a branch without it: it is told again.
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q3" }, s.ctx);
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		await s.events.agent_end({}, s.ctx);
+		const sent = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q4" }, s.ctx);
+		assert.equal(sent.message?.customType, "waypoint_cache_miss", "delivered on the next turn");
+		s.branch.push({ type: "custom_message", customType: sent.message.customType, content: sent.message.content, display: false, id: "cm-f", parentId: null });
+		const idx = s.branch.findIndex((e) => e.id === "cm-f");
+		s.branch.splice(idx, 1); // fork: the notice is not on this branch any more
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		await s.events.agent_end({}, s.ctx);
+		const forked = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q5" }, s.ctx);
+		assert.equal(forked.message?.customType, "waypoint_cache_miss", "a fork without the notice is told again");
+	} finally {
+		clock.restore();
+	}
+}
+
+{
+	// After a checkpoint has been applied (a cut exists), a cold turn is not a no-checkpoint cold turn.
+	const { s } = await coldSession("sess-cold-postcut");
+	let idle = true;
+	s.ctx.isIdle = () => idle;
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]); // applies the checkpoint, creating a cut
+		assert.ok(s.readMemory().cut, "precondition: a cut exists");
+		clock.fire(clock.pending(50)[0]);
+		await s.events.agent_end({}, s.ctx);
+		const next = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
+		assert.ok(!next.message || next.message.customType !== "waypoint_cache_miss", "no cache-miss notice once a cut exists");
+	} finally {
+		clock.restore();
+	}
+}
+
+{
+	// A budget alert and the cache-miss notice in the same turn ride one message, both tagged.
+	const s = boot("sess-cold-budget", { tokens: 100000, branch: BRANCH.map((e) => ({ ...e })) });
+	await s.events.session_start({}, s.ctx);
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+		clock.now += 10001;
+		clock.fire(clock.pending(10000)[0]);
+		await s.events.agent_end({}, s.ctx);
+		const both = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
+		assert.ok(both.message, "a message is produced");
+		assert.match(both.message.content, /<waypoint_cache_miss>/, "cache-miss block present");
+		assert.match(both.message.content, /<waypoint_budget /, "budget block present in the same message");
+	} finally {
+		clock.restore();
+	}
+}
+
 	// /reload or exit mid-watch: the old instance's timers must never fire.
 	const { s } = await coldSession("sess-cold-shutdown");
 	s.ctx.isIdle = () => false;

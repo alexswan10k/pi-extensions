@@ -181,6 +181,7 @@ interface RuntimeState {
   requestWatchTimer: ReturnType<typeof setTimeout> | null;
   requestWatchArmed: boolean;
   cacheTimeoutReplay: { prompt?: string; images?: any[]; messageType?: string } | null;
+  coldNoticePending: boolean; // a cold turn happened with no checkpoints; the next turn tells the model (never persisted)
   warmTtftMs: number | null; // smoothed warm time-to-first-token on watched turns (never persisted)
   measureTtft: boolean; // the armed watch's first token is a warm-TTFT sample
   requestStartedAt: number | null;
@@ -258,6 +259,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     requestWatchTimer: null,
     requestWatchArmed: false,
     cacheTimeoutReplay: null,
+    coldNoticePending: false,
     warmTtftMs: null,
     measureTtft: false,
     requestStartedAt: null,
@@ -1278,16 +1280,30 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     };
     state.replayTimer = setTimeout(attempt, REPLAY_POLL_MS);
   }
+  // "Once" is read from the transcript, not kept in memory: a fork or session switch that
+  // no longer holds the notice gets it again, and a restored session never repeats it.
+  function coldNoticeInBranch(ctx: ExtensionContext): boolean {
+    const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
+    const tag = "<waypoint_cache_miss>";
+    return branch.some((e) => {
+      if (e?.type !== "custom_message") return false;
+      const c = e.content;
+      if (typeof c === "string") return c.includes(tag);
+      return Array.isArray(c) && c.some((part: any) => typeof part?.text === "string" && part.text.includes(tag));
+    });
+  }
   function armRequestWatch(ctx: ExtensionContext, event: any): void {
     clearRequestWatch();
     state.measureTtft = false;
-    if (!state.persisted.enabled || !proposalList().length) return;
+    if (!state.persisted.enabled) return;
+    if (!proposalList().length && state.persisted.cut) return; // already compacted: nothing left to apply
     if ((event as any)?.messageType !== "user") return;
     const prompt = typeof (event as any)?.prompt === "string" ? (event as any).prompt : "";
     if (WAYPOINT_POKE.test(prompt) && !WATCHED_POKE.test(prompt)) return;
     const timeoutMs = cacheTimeoutMs();
     state.requestWatchArmed = true;
-    state.measureTtft = true;
+    // Only a turn with a checkpoint on standby is a fair warm-TTFT sample; full-history turns are slow by nature.
+    state.measureTtft = proposalList().length > 0;
     state.requestStartedAt = Date.now();
     const images = Array.isArray((event as any)?.images) ? (event as any).images : undefined;
     state.cacheTimeoutReplay = { prompt, images, messageType: (event as any)?.messageType };
@@ -1296,7 +1312,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       clearRequestWatch();
       state.measureTtft = false;
       state.cacheTimeoutReplay = null;
-      if (!state.persisted.enabled || !proposalList().length) return;
+      if (!state.persisted.enabled) return;
+      if (!proposalList().length) {
+        // Nothing on standby to apply, so the slow request runs on. With no checkpoint in
+        // place at all, tell the model on its next turn to start keeping checkpoints.
+        if (!state.persisted.cut && !coldNoticeInBranch(ctx)) state.coldNoticePending = true;
+        return;
+      }
       const n = proposalList().length;
       // Flip compaction on now: the cut is recorded before the abort, so the retry
       // (and every request after it) goes out as [system + checkpoint + tail].
@@ -2606,6 +2628,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     clearReplay();
     state.cacheTimeoutReplay = null;
     state.measureTtft = false;
+    state.coldNoticePending = false;
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -2613,6 +2636,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.isBusy = false;
     state.isCompacting = false; // never persisted — always false on boot
     loadState(ctx); // restores durable state, including any queued checkpoint
+    state.coldNoticePending = false; // in-memory only: never carry a notice across sessions
     applySettingsFile(ctx); // a settings file, when present, is the cross-session choice
     state.lastActiveAt = Date.now(); // idle clock restarts with the session
     syncToolVisibility();
@@ -2687,15 +2711,27 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
     // The volatile budget state never enters the head — only the stable protocol
     // block (with its model-relative ceiling line) is appended to the system prompt.
+    const coldNotice = state.coldNoticePending && !proposalList().length && !state.persisted.cut;
+    state.coldNoticePending = false;
+    const blocks: string[] = [];
+    if (budgetAlert) {
+      blocks.push(`<waypoint_budget level="${budgetPercent >= 100 ? "critical" : budgetPercent >= 75 ? "warning" : "notice"}">\n${budgetAlert}\n</waypoint_budget>`);
+    }
+    if (coldNotice) {
+      blocks.push(
+        `<waypoint_cache_miss>\nThe first token was slow on the last turn, so your KV cache may have gone cold, and you had no checkpoint to compact with: the whole prefix was likely re-read. ` +
+          `Expect this again on later cold turns. Maintain checkpoints from now on: when you finish a phase of work, call \`checkpoint\` (continueAfter: false, applyNow unset) so a future cold turn can compact instead of re-reading everything.\n</waypoint_cache_miss>`
+      );
+    }
     return {
       systemPrompt: (event.systemPrompt || "") + renderProtocolBlock(ctx, state.persisted),
-      ...(budgetAlert
+      ...(blocks.length
         ? {
             message: {
-              customType: "waypoint_budget",
-              content: `<waypoint_budget level="${budgetPercent >= 100 ? "critical" : budgetPercent >= 75 ? "warning" : "notice"}">\n${budgetAlert}\n</waypoint_budget>`,
+              customType: budgetAlert ? "waypoint_budget" : "waypoint_cache_miss",
+              content: blocks.join("\n"),
               display: false,
-              details: { tokens, budgetCeiling, budgetPercent },
+              details: { tokens, budgetCeiling, budgetPercent, coldNotice },
             },
           }
         : {}),
