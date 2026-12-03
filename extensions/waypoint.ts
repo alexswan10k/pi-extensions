@@ -177,6 +177,7 @@ interface RuntimeState {
   lastSentCutAt: string | null; // createdAt of the cut that elided the latest outgoing request (null: not elided)
   lastSentTailTokens: number; // estimated tokens of the post-cut messages in that request
   tagTierThisTurn: number; // highest context tier (1 = 75%+, 2 = 100%) already tagged on a tool result this turn
+  budgetWarnTier: number; // highest turn-start warning already given this crossing: 1 = 50%, 2 = 75% (in-memory)
   replayTimer: ReturnType<typeof setTimeout> | null;
   requestWatchTimer: ReturnType<typeof setTimeout> | null;
   requestWatchArmed: boolean;
@@ -255,6 +256,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     lastSentCutAt: null,
     lastSentTailTokens: 0,
     tagTierThisTurn: 0,
+    budgetWarnTier: 0,
     replayTimer: null,
     requestWatchTimer: null,
     requestWatchArmed: false,
@@ -314,6 +316,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   }
 
   function loadState(ctx: ExtensionContext): void {
+    lastSavedJson = null; // the dedupe cache belongs to the branch just read, not the previous one
     const found = readStateRaw(ctx);
     if (found) {
       try {
@@ -2629,6 +2632,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.cacheTimeoutReplay = null;
     state.measureTtft = false;
     state.coldNoticePending = false;
+    state.forceApplyNext = false;
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -2637,6 +2641,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.isCompacting = false; // never persisted — always false on boot
     loadState(ctx); // restores durable state, including any queued checkpoint
     state.coldNoticePending = false; // in-memory only: never carry a notice across sessions
+    state.forceApplyNext = false; // in-memory only: /waypoint checkpoint now is per session
+    state.budgetWarnTier = 0;
     applySettingsFile(ctx); // a settings file, when present, is the cross-session choice
     state.lastActiveAt = Date.now(); // idle clock restarts with the session
     syncToolVisibility();
@@ -2696,13 +2702,16 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
     } else {
       state.persisted.overBudgetTurns = 0;
-      if (budgetPercent >= 75) {
+      // Two warnings, each announced once per crossing (50%, then 75%); the 100% grace alerts above repeat.
+      const warnTier = budgetPercent >= 75 ? 2 : budgetPercent >= 50 ? 1 : 0;
+      if (warnTier === 0) state.budgetWarnTier = 0; // back under 50%: the next crossing is announced again
+      if (warnTier > state.budgetWarnTier) {
+        state.budgetWarnTier = warnTier;
         budgetAlert =
-          `[CONTEXT WARNING: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor). ` +
-          `Reach a clean checkpoint soon and call \`checkpoint\` to free context.]`;
-      } else if (budgetPercent >= 50) {
-        budgetAlert =
-          `[CONTEXT NOTICE: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor) used.]`;
+          warnTier === 2
+            ? `[CONTEXT WARNING: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor). ` +
+              `Reach a clean checkpoint soon and call \`checkpoint\` to free context.]`
+            : `[CONTEXT NOTICE: ${budgetPercent}% of budget (${tokens}/${budgetCeiling} tokens, of which ~${Math.round(historyTokens / 1000)}k is conversation and ~${Math.round(floorTokens / 1000)}k is the fixed floor) used.]`;
       }
     }
 
@@ -2769,17 +2778,13 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
     if (!state.persisted.enabled || event.toolName === "checkpoint") return;
 
-    // Tag only when the tier rises within this turn (75%, then 100%). Below 75% the turn-start
-    // notice is enough; a tier already tagged this turn is not repeated on every tool result.
+    // Only the emergency (100%) is tagged on tool results, once per turn. The 50% and 75%
+    // warnings are announced once per crossing at turn start, not on every tool call.
     const { budgetPercent } = getBudgetMetrics(ctx);
-    const tier = budgetPercent >= 100 ? 2 : budgetPercent >= 75 ? 1 : 0;
-    if (tier === 0 || tier <= state.tagTierThisTurn) return;
-    state.tagTierThisTurn = tier;
+    if (budgetPercent < 100 || state.tagTierThisTurn >= 2) return;
+    state.tagTierThisTurn = 2;
 
-    const tag =
-      tier === 2
-        ? `[CRITICAL 100% context: grace ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}. Call checkpoint now.]`
-        : `[WARNING ${budgetPercent}% context: checkpoint soon.]`;
+    const tag = `[CRITICAL 100% context: grace ${state.persisted.overBudgetTurns}/${state.persisted.graceTurns}. Call checkpoint now.]`;
 
     const existing = Array.isArray(event.content) ? event.content : [];
     return {

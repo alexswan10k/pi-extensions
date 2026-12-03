@@ -1220,6 +1220,42 @@ const budgetNote = () => ({ role: "custom", customType: "waypoint_budget", conte
 	}
 }
 
+{
+	// A fork back to a branch with no state entry must not swallow a re-set: the save cache follows the branch.
+	const s = boot("sess-fork-sync", { tokens: 1000, branch: [] });
+	await s.events.session_start({}, s.ctx);
+	await s.commands["waypoint"].handler("budget 70k", s.ctx);
+	const stateEntries = () => s.branch.filter((e) => e.type === "custom");
+	assert.ok(stateEntries().length >= 1, "precondition: the setting was written");
+	for (let i = s.branch.length - 1; i >= 0; i--) if (s.branch[i].type === "custom") s.branch.splice(i, 1); // fork: state entries gone
+	await s.events.session_start({}, s.ctx);
+	assert.notEqual(s.readMemory().budgetTokens, 70000, "precondition: the forked branch has defaults");
+	const before = stateEntries().length;
+	await s.commands["waypoint"].handler("budget 70k", s.ctx);
+	assert.ok(stateEntries().length > before, "re-setting on the forked branch is written");
+	await s.events.session_start({}, s.ctx);
+	assert.equal(s.readMemory().budgetTokens, 70000, "and survives a restart on that branch");
+}
+
+{
+	// Turn-start notices: 50% and 75% each once per crossing; the tool-result tag is emergency-only.
+	const s = boot("sess-warn-tiers", { tokens: 40000, branch: [] });
+	await s.events.session_start({}, s.ctx);
+	await s.commands["waypoint"].handler("budget 70k", s.ctx); // 40k = 57%
+	const turn = () => s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+	assert.match((await turn()).message?.content ?? "", /CONTEXT NOTICE/, "50% notice on the first crossing");
+	assert.equal((await turn()).message, undefined, "not repeated on the next turn at 57%");
+	s.ctx.getContextUsage = () => ({ contextWindow: 100000, tokens: 60000 }); // 86%
+	assert.match((await turn()).message?.content ?? "", /CONTEXT WARNING/, "75% warning on the crossing");
+	assert.equal((await turn()).message, undefined, "75% warning not repeated");
+	s.ctx.getContextUsage = () => ({ contextWindow: 100000, tokens: 60000 });
+	assert.equal(await s.events.tool_result({ toolName: "read", content: [] }, s.ctx), undefined, "no per-tool tag at 75%");
+	s.ctx.getContextUsage = () => ({ contextWindow: 100000, tokens: 75000 }); // over the 70k ceiling
+	const tagged = await s.events.tool_result({ toolName: "read", content: [] }, s.ctx);
+	assert.match(tagged?.content?.at(-1)?.text ?? "", /CRITICAL 100%/, "emergency tag at 100%");
+	assert.equal(await s.events.tool_result({ toolName: "read", content: [] }, s.ctx), undefined, "emergency tag once per turn");
+}
+
 	// /reload or exit mid-watch: the old instance's timers must never fire.
 	const { s } = await coldSession("sess-cold-shutdown");
 	s.ctx.isIdle = () => false;
