@@ -54,10 +54,10 @@ const RECLAIM_MARGIN_TOKENS = 5_000;
 // absolute keeps a 25k+ prefix shrinking (the user's number); the relative keeps
 // the gate from firing forever when the floor itself is 25k+ (a fat tool head).
 const PRESSURE_ABS_TOKENS = 25_000;
-// Per-slot ceiling. LM Studio loads one context length across PARALLEL slots. With the unified KV
-// cache on, the slots share one pool, so a session can only safely use loaded_context / parallel.
-// With it off, each slot has its own context and the session may use the whole loaded context.
-// When the flag cannot be read, the division is kept (early checkpoints beat overflow crashes).
+// Per-slot ceiling. LM Studio passes its context length to llama.cpp as -c and runs PARALLEL slots.
+// Unified KV off: llama.cpp gives each sequence n_ctx / n_seq, a hard cap. Unified on: one shared
+// pool, so loaded_context / parallel is the fair (safe) share. Either way a session gets
+// loaded_context / parallel; the flag is only reported, never used to widen the window.
 // The lookup is cached, refreshed off the hot path, and fails open.
 const SLOT_LOOKUP_TIMEOUT_MS = 1_500;
 const SLOT_CACHE_TTL_MS = 10 * 60_000;
@@ -196,21 +196,22 @@ function unifiedFromLocalConfig(modelKey: string): boolean | null {
 }
 
 /**
- * The window one session may use on a loaded LM Studio model. Unified on: the pool is shared, so
- * context / slots. Off: each slot has its own context. Unknown: divide, the safer guess.
+ * The window one session may use on a loaded LM Studio model: always context / slots. LM Studio passes
+ * its context length to llama.cpp as -c. Unified off: llama.cpp gives each sequence n_ctx / n_seq, a hard
+ * cap. Unified on: one shared pool, so context / slots is the fair (safe) share. The flag only changes the note.
  */
 function slotWindowOf(
   context: number,
   slots: number,
   unified: boolean | null,
 ): { window: number; note: string } {
-  if (unified === false) {
-    return { window: context, note: `LM Studio loads ${Math.round(context / 1000)}k, unified KV off (each of ${slots} slot(s) has its own)` };
-  }
+  const k = Math.round(context / 1000);
   const note =
-    unified === true
-      ? `LM Studio loads ${Math.round(context / 1000)}k across ${slots} slot(s), unified KV shared`
-      : `LM Studio loads ${Math.round(context / 1000)}k across ${slots} slot(s); unified KV unknown, dividing to be safe`;
+    unified === false
+      ? `LM Studio loads ${k}k across ${slots} slot(s), unified KV off (hard per-slot cap)`
+      : unified === true
+        ? `LM Studio loads ${k}k across ${slots} slot(s), unified KV shared`
+        : `LM Studio loads ${k}k across ${slots} slot(s); unified KV unknown`;
   return { window: Math.floor(context / slots), note };
 }
 

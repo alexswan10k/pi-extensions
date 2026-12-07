@@ -1671,7 +1671,7 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
   }
 }
 // ---- Phase 29: the unified KV cache decides whether the loaded context is divided ----
-// Loaded 400128 tokens, PARALLEL 4. Unified on: 100032 per session. Unified off: the whole 400128.
+// Loaded 400128 tokens, PARALLEL 4. Unified on: 100032 per session. Unified off: also 100032 (llama.cpp gives each sequence n_ctx / n_seq, a hard cap).
 // HOME points at an empty temp dir, so LM Studio's real per-model files never affect these cases.
 {
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "kvhome-"));
@@ -1683,7 +1683,6 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
   };
   const v1WithFlag = (name, value) => ({ models: [{ key: "qwen/qwen4-35b-a3b", loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 400128, parallel: 4, [name]: value } }] }] });
   const SHARED = /Effective context budget: 90k tokens \(of the 100k-token model window\)/;
-  const WHOLE = /Effective context budget: 390k tokens \(of the 400k-token model window\)/;
   const booted = async (id, { model = lmModel, v1 = v1Loaded } = {}) => {
     mockServer({ "/api/v1/models": v1, "/api/v0/models": v0Loaded });
     const s = boot(id, { model, window: 1048576 });
@@ -1701,9 +1700,9 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
       assert.match(notified(s), /LM Studio loads 400k across 4 slot\(s\), unified KV shared/, "status says the pool is shared");
       writeLmConfig(false);
       const off = await booted("sess-kv-file-off");
-      assert.match(await headOf(off), WHOLE, "unified off in the file: each slot has its own context, so the whole context");
+      assert.match(await headOf(off), SHARED, "unified off in the file: still divided, the per-slot cap is context / parallel");
       await off.commands["waypoint"].handler("status", off.ctx);
-      assert.match(notified(off), /LM Studio loads 400k, unified KV off \(each of 4 slot\(s\) has its own\)/, "status says each slot has its own");
+      assert.match(notified(off), /LM Studio loads 400k across 4 slot\(s\), unified KV off \(hard per-slot cap\)/, "status says the cap is hard");
     }
     {
       // No flag anywhere: keep dividing, and say so.
@@ -1711,14 +1710,14 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
       const s = await booted("sess-kv-unknown");
       assert.match(await headOf(s), SHARED, "unknown: divide, the safer guess");
       await s.commands["waypoint"].handler("status", s.ctx);
-      assert.match(notified(s), /unified KV unknown, dividing to be safe/, "status says the flag is unknown");
+      assert.match(notified(s), /unified KV unknown/, "status says the flag is unknown");
     }
     {
       // The API wins over the file when it reports the flag, under any of the likely names.
       writeLmConfig(true);
-      assert.match(await headOf(await booted("sess-kv-api-off", { v1: v1WithFlag("use_unified_kv_cache", false) })), WHOLE, "API says off");
+      assert.match(await headOf(await booted("sess-kv-api-off", { v1: v1WithFlag("use_unified_kv_cache", false) })), SHARED, "API says off");
       assert.match(await headOf(await booted("sess-kv-api-on", { v1: v1WithFlag("kv_unified", true) })), SHARED, "API says on");
-      assert.match(await headOf(await booted("sess-kv-api-camel", { v1: v1WithFlag("useUnifiedKvCache", false) })), WHOLE, "camelCase name is read too");
+      assert.match(await headOf(await booted("sess-kv-api-camel", { v1: v1WithFlag("useUnifiedKvCache", false) })), SHARED, "camelCase name is read too");
       fs.rmSync(lmConfigFile, { force: true });
     }
     {
@@ -1735,10 +1734,10 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
       fs.writeFileSync(settingsPath, JSON.stringify({ kvUnified: true }));
       assert.match(await headOf(await booted("sess-kv-override-on")), SHARED, "override true beats a file that says off");
       fs.writeFileSync(settingsPath, JSON.stringify({ kvUnified: false }));
-      assert.match(await headOf(await booted("sess-kv-override-off", { v1: v1WithFlag("kv_unified", true) })), WHOLE, "override false beats an API that says on");
+      assert.match(await headOf(await booted("sess-kv-override-off", { v1: v1WithFlag("kv_unified", true) })), SHARED, "override false beats an API that says on");
       fs.writeFileSync(settingsPath, JSON.stringify({ kvUnified: "yes" }));
       const bad = await booted("sess-kv-override-bad");
-      assert.match(await headOf(bad), WHOLE, "a bad override is ignored: the file says off");
+      assert.match(await headOf(bad), SHARED, "a bad override is ignored: divided either way");
       await bad.commands["waypoint"].handler("status", bad.ctx);
       assert.match(notified(bad), /bad value for "kvUnified" ignored/, "the bad value is reported");
       fs.rmSync(settingsPath, { force: true });
