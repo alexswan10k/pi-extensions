@@ -1620,7 +1620,7 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
   assert.equal(await headOf(s), head, "the head is byte-stable across turns");
   assert.equal(fetchUrls.length, 2, "no further lookup while the cache is fresh");
   await s.commands["waypoint"].handler("status", s.ctx);
-  assert.match(notified(s), /per slot, LM Studio loads 400k across 4 slot/, "status says where the window came from");
+  assert.match(notified(s), /window 100032, LM Studio loads 400k across 4 slot\(s\); unified KV unknown/, "status says where the window came from");
   await s.commands["waypoint"].handler("budget 50k", s.ctx);
   assert.match(await headOf(s), /Effective context budget: 50k tokens/, "an explicit budget still wins over the slot share");
 }
@@ -1668,6 +1668,86 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
     assert.equal(await headOf(s), head, "a failed refresh keeps the known per-slot window");
   } finally {
     Date.now = realNow;
+  }
+}
+// ---- Phase 29: the unified KV cache decides whether the loaded context is divided ----
+// Loaded 400128 tokens, PARALLEL 4. Unified on: 100032 per session. Unified off: the whole 400128.
+// HOME points at an empty temp dir, so LM Studio's real per-model files never affect these cases.
+{
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "kvhome-"));
+  const realHome = process.env.HOME;
+  const lmConfigFile = path.join(home, ".lmstudio", ".internal", "user-concrete-model-default-config", "qwen", "qwen4-35b-a3b.json");
+  const writeLmConfig = (value) => {
+    fs.mkdirSync(path.dirname(lmConfigFile), { recursive: true });
+    fs.writeFileSync(lmConfigFile, JSON.stringify({ preset: "", operation: { fields: [] }, load: { fields: [{ key: "llm.load.contextLength", value: 400000 }, { key: "llm.load.useUnifiedKvCache", value }] } }));
+  };
+  const v1WithFlag = (name, value) => ({ models: [{ key: "qwen/qwen4-35b-a3b", loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 400128, parallel: 4, [name]: value } }] }] });
+  const SHARED = /Effective context budget: 90k tokens \(of the 100k-token model window\)/;
+  const WHOLE = /Effective context budget: 390k tokens \(of the 400k-token model window\)/;
+  const booted = async (id, { model = lmModel, v1 = v1Loaded } = {}) => {
+    mockServer({ "/api/v1/models": v1, "/api/v0/models": v0Loaded });
+    const s = boot(id, { model, window: 1048576 });
+    await s.events.session_start({}, s.ctx);
+    return s;
+  };
+  process.env.HOME = home;
+  try {
+    {
+      // Detection from LM Studio's own file for a local server: the flag true means shared, false means each slot has its own.
+      writeLmConfig(true);
+      const s = await booted("sess-kv-file-on");
+      assert.match(await headOf(s), SHARED, "unified on in the file: the loaded context is shared, so divide");
+      await s.commands["waypoint"].handler("status", s.ctx);
+      assert.match(notified(s), /LM Studio loads 400k across 4 slot\(s\), unified KV shared/, "status says the pool is shared");
+      writeLmConfig(false);
+      const off = await booted("sess-kv-file-off");
+      assert.match(await headOf(off), WHOLE, "unified off in the file: each slot has its own context, so the whole context");
+      await off.commands["waypoint"].handler("status", off.ctx);
+      assert.match(notified(off), /LM Studio loads 400k, unified KV off \(each of 4 slot\(s\) has its own\)/, "status says each slot has its own");
+    }
+    {
+      // No flag anywhere: keep dividing, and say so.
+      fs.rmSync(lmConfigFile, { force: true });
+      const s = await booted("sess-kv-unknown");
+      assert.match(await headOf(s), SHARED, "unknown: divide, the safer guess");
+      await s.commands["waypoint"].handler("status", s.ctx);
+      assert.match(notified(s), /unified KV unknown, dividing to be safe/, "status says the flag is unknown");
+    }
+    {
+      // The API wins over the file when it reports the flag, under any of the likely names.
+      writeLmConfig(true);
+      assert.match(await headOf(await booted("sess-kv-api-off", { v1: v1WithFlag("use_unified_kv_cache", false) })), WHOLE, "API says off");
+      assert.match(await headOf(await booted("sess-kv-api-on", { v1: v1WithFlag("kv_unified", true) })), SHARED, "API says on");
+      assert.match(await headOf(await booted("sess-kv-api-camel", { v1: v1WithFlag("useUnifiedKvCache", false) })), WHOLE, "camelCase name is read too");
+      fs.rmSync(lmConfigFile, { force: true });
+    }
+    {
+      // A server that is not on this machine: its LM Studio files are not ours to read.
+      writeLmConfig(false);
+      const remote = await booted("sess-kv-remote", { model: { ...lmModel, baseUrl: "http://192.168.1.20:1234/v1" } });
+      assert.match(await headOf(remote), SHARED, "remote server: file ignored, divide");
+      fs.rmSync(lmConfigFile, { force: true });
+    }
+    {
+      // .pi/waypoint.json kvUnified overrides detection, in both directions; a bad value is reported and ignored.
+      fs.mkdirSync(settingsDir, { recursive: true });
+      writeLmConfig(false);
+      fs.writeFileSync(settingsPath, JSON.stringify({ kvUnified: true }));
+      assert.match(await headOf(await booted("sess-kv-override-on")), SHARED, "override true beats a file that says off");
+      fs.writeFileSync(settingsPath, JSON.stringify({ kvUnified: false }));
+      assert.match(await headOf(await booted("sess-kv-override-off", { v1: v1WithFlag("kv_unified", true) })), WHOLE, "override false beats an API that says on");
+      fs.writeFileSync(settingsPath, JSON.stringify({ kvUnified: "yes" }));
+      const bad = await booted("sess-kv-override-bad");
+      assert.match(await headOf(bad), WHOLE, "a bad override is ignored: the file says off");
+      await bad.commands["waypoint"].handler("status", bad.ctx);
+      assert.match(notified(bad), /bad value for "kvUnified" ignored/, "the bad value is reported");
+      fs.rmSync(settingsPath, { force: true });
+    }
+  } finally {
+    if (realHome === undefined) delete process.env.HOME;
+    else process.env.HOME = realHome;
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(settingsPath, { force: true });
   }
 }
 globalThis.fetch = realFetch;

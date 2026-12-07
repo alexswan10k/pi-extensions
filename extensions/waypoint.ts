@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { isOrcaBot } from "../lib/orca.ts";
 
@@ -53,12 +54,17 @@ const RECLAIM_MARGIN_TOKENS = 5_000;
 // absolute keeps a 25k+ prefix shrinking (the user's number); the relative keeps
 // the gate from firing forever when the floor itself is 25k+ (a fat tool head).
 const PRESSURE_ABS_TOKENS = 25_000;
-// Per-slot ceiling. LM Studio loads one context length and shares its KV pool across PARALLEL
-// slots, so one session can only safely use loaded_context / parallel. The lookup is cached,
-// refreshed off the hot path, and fails open to the whole window.
+// Per-slot ceiling. LM Studio loads one context length across PARALLEL slots. With the unified KV
+// cache on, the slots share one pool, so a session can only safely use loaded_context / parallel.
+// With it off, each slot has its own context and the session may use the whole loaded context.
+// When the flag cannot be read, the division is kept (early checkpoints beat overflow crashes).
+// The lookup is cached, refreshed off the hot path, and fails open.
 const SLOT_LOOKUP_TIMEOUT_MS = 1_500;
 const SLOT_CACHE_TTL_MS = 10 * 60_000;
 const SLOT_FAILURE_TTL_MS = 60_000;
+// LM Studio's own per-model load settings, one JSON file per model (read only, never written).
+const LM_STUDIO_MODEL_CONFIG_DIR = () => path.join(os.homedir(), ".lmstudio", ".internal", "user-concrete-model-default-config");
+const UNIFIED_KV_FIELD = "llm.load.useUnifiedKvCache";
 // A provider error that means "this prompt does not fit the server's context", whatever it is called.
 const OVERFLOW_ERROR =
   /context (size|length|window)[^.]*?\b(exceeded|exceeds)\b|exceeds the available context|maximum context length|context[_ ]length[_ ]exceeded|prompt is too long/i;
@@ -95,6 +101,7 @@ function ceilingOf(window: number, persisted: PersistedSessionState): number {
 }
 
 type SlotCache = { key: string; window: number | null; note: string; at: number };
+type Loaded = { context: number; parallel: number | null; unifiedApi: boolean | null };
 
 /** The local LM Studio (or other OpenAI-compatible) origin of the current model, from pi's provider base URL. */
 function lmStudioOrigin(ctx: ExtensionContext): string | null {
@@ -113,22 +120,98 @@ function lmStudioOrigin(ctx: ExtensionContext): string | null {
 }
 
 /** Loaded context and parallel slots for `modelId`. The v1 API reports both; v0 reports only the context. */
-function parseLoaded(v1: any, v0: any, modelId: string): { context: number; parallel: number | null } | null {
+function parseLoaded(v1: any, v0: any, modelId: string): Loaded | null {
   for (const m of Array.isArray(v1?.models) ? v1.models : []) {
     if (m?.key !== modelId) continue;
     for (const inst of Array.isArray(m.loaded_instances) ? m.loaded_instances : []) {
       const context = Number(inst?.config?.context_length);
       if (context > 0) {
         const parallel = Number(inst.config.parallel);
-        return { context, parallel: parallel > 0 ? parallel : null };
+        return { context, parallel: parallel > 0 ? parallel : null, unifiedApi: unifiedFromApi(inst) };
       }
     }
   }
   for (const m of Array.isArray(v0?.data) ? v0.data : []) {
     const context = Number(m?.loaded_context_length);
-    if (m?.id === modelId && m?.state === "loaded" && context > 0) return { context, parallel: null };
+    if (m?.id === modelId && m?.state === "loaded" && context > 0) return { context, parallel: null, unifiedApi: null };
   }
   return null;
+}
+
+/** The unified-KV flag if the API ever reports one, under any of the names LM Studio might give it. */
+function unifiedFromApi(inst: any): boolean | null {
+  const config = inst?.config && typeof inst.config === "object" ? inst.config : {};
+  for (const [name, value] of Object.entries(config)) {
+    if (typeof value === "boolean" && /^(use_?)?unified_?kv(_?cache)?$|^kv_?unified$/i.test(name)) return value;
+  }
+  return null;
+}
+
+/** True when the origin names this machine. The per-model config file is only read for a local server. */
+function isLoopbackOrigin(origin: string): boolean {
+  const host = new URL(origin).hostname;
+  return host === "localhost" || host === "[::1]" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+/** The per-model config files for `modelKey`: `<publisher>/<name>.json`, or the .gguf.json files of a `<publisher>/<name>/` repo folder. */
+function modelConfigFiles(modelKey: string): string[] {
+  const root = LM_STUDIO_MODEL_CONFIG_DIR();
+  const [publisher, ...rest] = modelKey.split("/");
+  const name = rest.join("/");
+  if (!publisher || !name || name.includes("..") || publisher.includes("..")) return [];
+  const exact = path.join(root, publisher, `${name}.json`);
+  if (fs.existsSync(exact)) return [exact];
+  // The publisher and repo folders may differ in case from the API key.
+  const folderOf = (parent: string, wanted: string): string | null => {
+    const hit = fs.readdirSync(parent, { withFileTypes: true }).find((e) => e.isDirectory() && e.name.toLowerCase() === wanted.toLowerCase());
+    return hit ? path.join(parent, hit.name) : null;
+  };
+  const pubDir = folderOf(root, publisher);
+  const repoDir = pubDir && !name.includes("/") ? folderOf(pubDir, name) : null;
+  if (!repoDir) return [];
+  return fs
+    .readdirSync(repoDir)
+    .filter((f) => f.endsWith(".gguf.json"))
+    .map((f) => path.join(repoDir, f));
+}
+
+/**
+ * LM Studio's own unified-KV setting for a model loaded on this machine, read from its per-model config.
+ * Null when there is no file, the field is absent, or the files disagree. Never throws.
+ */
+function unifiedFromLocalConfig(modelKey: string): boolean | null {
+  try {
+    const values = new Set<boolean>();
+    for (const file of modelConfigFiles(modelKey)) {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      const fields = Array.isArray(raw?.load?.fields) ? raw.load.fields : [];
+      const hit = fields.find((f: any) => f?.key === UNIFIED_KV_FIELD);
+      if (typeof hit?.value !== "boolean") return null;
+      values.add(hit.value);
+    }
+    return values.size === 1 ? [...values][0] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The window one session may use on a loaded LM Studio model. Unified on: the pool is shared, so
+ * context / slots. Off: each slot has its own context. Unknown: divide, the safer guess.
+ */
+function slotWindowOf(
+  context: number,
+  slots: number,
+  unified: boolean | null,
+): { window: number; note: string } {
+  if (unified === false) {
+    return { window: context, note: `LM Studio loads ${Math.round(context / 1000)}k, unified KV off (each of ${slots} slot(s) has its own)` };
+  }
+  const note =
+    unified === true
+      ? `LM Studio loads ${Math.round(context / 1000)}k across ${slots} slot(s), unified KV shared`
+      : `LM Studio loads ${Math.round(context / 1000)}k across ${slots} slot(s); unified KV unknown, dividing to be safe`;
+  return { window: Math.floor(context / slots), note };
 }
 
 function renderProtocolBlock(window: number, persisted: PersistedSessionState): string {
@@ -528,7 +611,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // at every session start and override the stored per-session values for those keys. Without
   // it, nothing changes: settings are the per-session implicit configuration.
   // `slots` is only the fallback for a local server whose API does not report its parallel count.
-  const SETTINGS_KEYS = ["settle", "budget", "idleMinutes", "slots"] as const;
+  const SETTINGS_KEYS = ["settle", "budget", "idleMinutes", "slots", "kvUnified"] as const;
   const OBSOLETE_SETTINGS_KEYS = ["policy"]; // accepted silently so old files keep working
 
   function settingsPath(ctx: ExtensionContext): string {
@@ -567,6 +650,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       else if (key === "budget" && (v === null || (typeof v === "number" && v >= MIN_BUDGET_TOKENS))) values[key] = v;
       else if (key === "idleMinutes" && typeof v === "number" && v >= 0 && v <= 1440) values[key] = v;
       else if (key === "slots" && Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 64) values[key] = v;
+      else if (key === "kvUnified" && typeof v === "boolean") values[key] = v;
       else problems.push(`bad value for "${key}" ignored`);
     }
     return { values, problems };
@@ -606,15 +690,19 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       state.slotCache = { ...c, at: Date.now() - (SLOT_CACHE_TTL_MS - SLOT_FAILURE_TTL_MS) };
       return;
     }
-    const slots = found?.parallel ?? slotsSetting(ctx);
-    state.slotCache = found
-      ? {
-          key,
-          window: Math.floor(found.context / (slots ?? 1)),
-          note: `LM Studio loads ${Math.round(found.context / 1000)}k across ${slots ?? 1} slot(s)`,
-          at: Date.now(),
-        }
-      : { key, window: null, note: "", at: Date.now() };
+    if (!found) {
+      state.slotCache = { key, window: null, note: "", at: Date.now() };
+      return;
+    }
+    // The settings file wins; then the API, if it ever reports the flag; then LM Studio's own file on this machine.
+    const fileUnified = readSettingsFile(ctx)?.values.kvUnified;
+    const unified =
+      typeof fileUnified === "boolean"
+        ? fileUnified
+        : found.unifiedApi ?? (isLoopbackOrigin(origin) ? unifiedFromLocalConfig(modelId) : null);
+    const slots = found.parallel ?? slotsSetting(ctx) ?? 1;
+    const { window, note } = slotWindowOf(found.context, slots, unified);
+    state.slotCache = { key, window, note, at: Date.now() };
   }
   function slotCacheNow(ctx: ExtensionContext): SlotCache | null {
     const origin = lmStudioOrigin(ctx);
@@ -2182,7 +2270,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return [
       "Waypoint",
       `  State    ${state.persisted.enabled ? "ENABLED" : "DISABLED"}`,
-      `  Budget   ${renderBudgetBar(budgetPercent)} ${budgetPercent}%  (${tokens}/${Math.round(budgetCeiling)} tokens; window ${physicalWindow}${slotCacheNow(ctx) ? ` per slot, ${slotCacheNow(ctx)!.note}` : ""}, ceiling ${state.persisted.budgetTokens ? "override" : "window minus headroom"}) — ${tier}`,
+      `  Budget   ${renderBudgetBar(budgetPercent)} ${budgetPercent}%  (${tokens}/${Math.round(budgetCeiling)} tokens; window ${physicalWindow}${slotCacheNow(ctx) ? `, ${slotCacheNow(ctx)!.note}` : ""}, ceiling ${state.persisted.budgetTokens ? "override" : "window minus headroom"}) — ${tier}`,
       `  Goal     ${pinDesc} | anchor: ${anchor}`,
       `  KV       ${kv}/${MAX_KV_ENTRIES} notes | file: .pi/memory/${currentSessionId(ctx).replace(/[^a-zA-Z0-9_-]/g, "_")}.json`,
       `  Timers   wake every ${state.persisted.keepAwakeMinutes > 0 ? `${state.persisted.keepAwakeMinutes}m` : "off"} | wake once ${state.persisted.idleCompactMinutes > 0 ? `${state.persisted.idleCompactMinutes}m` : "off"} | settle ${state.persisted.settleCompact ? "on" : "off"}${deferDesc}`,
