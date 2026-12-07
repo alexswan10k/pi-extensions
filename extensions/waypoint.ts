@@ -29,6 +29,7 @@ const LEGACY_STATE_ENTRY = "self_propagate_state";
 // "has the model been told this already?" is answered by scanning the branch after it.
 const CHECKPOINT_ENTRY = "waypoint_checkpoint";
 const CRITICAL_TAG = "[CRITICAL 100% context";
+const OVERFLOW_TAG = "<waypoint_overflow>";
 const LEGACY_IDLE_COMPACT_MINUTES = 15;
 // Local-model cache reality: there is NO TTL — other local sessions evict this
 // session's KV cache via memory pressure, typically within 10-15m of silence, and
@@ -52,6 +53,15 @@ const RECLAIM_MARGIN_TOKENS = 5_000;
 // absolute keeps a 25k+ prefix shrinking (the user's number); the relative keeps
 // the gate from firing forever when the floor itself is 25k+ (a fat tool head).
 const PRESSURE_ABS_TOKENS = 25_000;
+// Per-slot ceiling. LM Studio loads one context length and shares its KV pool across PARALLEL
+// slots, so one session can only safely use loaded_context / parallel. The lookup is cached,
+// refreshed off the hot path, and fails open to the whole window.
+const SLOT_LOOKUP_TIMEOUT_MS = 1_500;
+const SLOT_CACHE_TTL_MS = 10 * 60_000;
+const SLOT_FAILURE_TTL_MS = 60_000;
+// A provider error that means "this prompt does not fit the server's context", whatever it is called.
+const OVERFLOW_ERROR =
+  /context (size|length|window)[^.]*?\b(exceeded|exceeds)\b|exceeds the available context|maximum context length|context[_ ]length[_ ]exceeded|prompt is too long/i;
 
 // Static protocol text appended to every system prompt. MUST stay byte-identical
 // across turns and compactions: pi sends a forced prompt as the leading system
@@ -64,12 +74,18 @@ const PRESSURE_ABS_TOKENS = 25_000;
 // The window the session is running on now. Pi's usage window follows the model that
 // actually answers (under the auto router, the routed physical model). The selected model
 // can be the virtual router, whose 16k is a placeholder, so it is only a last resort.
-function windowOf(ctx: ExtensionContext): number {
+function physicalWindowOf(ctx: ExtensionContext): number {
   const fromUsage = ctx.getContextUsage?.()?.contextWindow;
   if (fromUsage) return fromUsage;
   const m: any = (ctx as any).model;
   if (m?.contextWindow && m.api !== "pi-virtual") return m.contextWindow;
   return 128000;
+}
+
+/** The window this session may use: pi's, or the per-slot share of a local server's loaded context when that is smaller. */
+function windowOf(ctx: ExtensionContext, slotWindow: number | null = null): number {
+  const physical = physicalWindowOf(ctx);
+  return slotWindow && slotWindow > 0 ? Math.min(physical, slotWindow) : physical;
 }
 
 /** The effective ceiling: min(override, window) if an override is set, else window minus headroom. */
@@ -78,8 +94,44 @@ function ceilingOf(window: number, persisted: PersistedSessionState): number {
   return Math.max(1, window - HEADROOM_TOKENS);
 }
 
-function renderProtocolBlock(ctx: ExtensionContext, persisted: PersistedSessionState): string {
-  const window = windowOf(ctx);
+type SlotCache = { key: string; window: number | null; note: string; at: number };
+
+/** The local LM Studio (or other OpenAI-compatible) origin of the current model, from pi's provider base URL. */
+function lmStudioOrigin(ctx: ExtensionContext): string | null {
+  const m: any = (ctx as any).model;
+  if (!m?.id || typeof m.baseUrl !== "string") return null;
+  let url: URL;
+  try {
+    url = new URL(m.baseUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const local = /^(localhost|\[::1\]|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|[\w-]+\.local)$/i.test(url.hostname);
+  if (!local && !/lmstudio/i.test(String(m.provider ?? ""))) return null; // never probe a cloud provider
+  return url.origin + url.pathname.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
+
+/** Loaded context and parallel slots for `modelId`. The v1 API reports both; v0 reports only the context. */
+function parseLoaded(v1: any, v0: any, modelId: string): { context: number; parallel: number | null } | null {
+  for (const m of Array.isArray(v1?.models) ? v1.models : []) {
+    if (m?.key !== modelId) continue;
+    for (const inst of Array.isArray(m.loaded_instances) ? m.loaded_instances : []) {
+      const context = Number(inst?.config?.context_length);
+      if (context > 0) {
+        const parallel = Number(inst.config.parallel);
+        return { context, parallel: parallel > 0 ? parallel : null };
+      }
+    }
+  }
+  for (const m of Array.isArray(v0?.data) ? v0.data : []) {
+    const context = Number(m?.loaded_context_length);
+    if (m?.id === modelId && m?.state === "loaded" && context > 0) return { context, parallel: null };
+  }
+  return null;
+}
+
+function renderProtocolBlock(window: number, persisted: PersistedSessionState): string {
   const ceiling = ceilingOf(window, persisted);
   return (
     `\n\n## Waypoint & Context Protocol\n` +
@@ -183,6 +235,11 @@ interface RuntimeState {
   requestWatchArmed: boolean;
   cacheTimeoutReplay: { prompt?: string; images?: any[]; messageType?: string } | null;
   coldNoticePending: boolean; // a cold turn happened with no checkpoints; the next turn tells the model (never persisted)
+  slotCache: SlotCache | null; // the local server's per-slot window for the current model (never persisted)
+  turnReplay: { prompt: string; images?: any[] } | null; // the user prompt of this run, while no response has started
+  overflowFailure: { replay: { prompt: string; images?: any[] } | null } | null; // a context-overflow error, decided at agent end
+  overflowRetried: boolean; // the one automatic retry after an overflow has been spent (cleared by a clean run)
+  overflowNoticePending: boolean; // an overflow had no checkpoint to compact with; the next turn tells the model once
   warmTtftMs: number | null; // smoothed warm time-to-first-token on watched turns (never persisted)
   measureTtft: boolean; // the armed watch's first token is a warm-TTFT sample
   requestStartedAt: number | null;
@@ -257,6 +314,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     requestWatchArmed: false,
     cacheTimeoutReplay: null,
     coldNoticePending: false,
+    slotCache: null,
+    turnReplay: null,
+    overflowFailure: null,
+    overflowRetried: false,
+    overflowNoticePending: false,
     warmTtftMs: null,
     measureTtft: false,
     requestStartedAt: null,
@@ -465,7 +527,8 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   // <cwd>/.pi/waypoint.json holds human-chosen settings. When it exists, its keys apply
   // at every session start and override the stored per-session values for those keys. Without
   // it, nothing changes: settings are the per-session implicit configuration.
-  const SETTINGS_KEYS = ["settle", "budget", "idleMinutes"] as const;
+  // `slots` is only the fallback for a local server whose API does not report its parallel count.
+  const SETTINGS_KEYS = ["settle", "budget", "idleMinutes", "slots"] as const;
   const OBSOLETE_SETTINGS_KEYS = ["policy"]; // accepted silently so old files keep working
 
   function settingsPath(ctx: ExtensionContext): string {
@@ -503,9 +566,63 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       } else if (key === "settle" && typeof v === "boolean") values[key] = v;
       else if (key === "budget" && (v === null || (typeof v === "number" && v >= MIN_BUDGET_TOKENS))) values[key] = v;
       else if (key === "idleMinutes" && typeof v === "number" && v >= 0 && v <= 1440) values[key] = v;
+      else if (key === "slots" && Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 64) values[key] = v;
       else problems.push(`bad value for "${key}" ignored`);
     }
     return { values, problems };
+  }
+  function slotsSetting(ctx: ExtensionContext): number | null {
+    const v = readSettingsFile(ctx)?.values.slots;
+    return typeof v === "number" ? v : null;
+  }
+
+  // --- Per-slot ceiling (local LM Studio) ---
+  // Refreshed before a turn starts (short timeout, fail open) and on model change; windowNow only reads the cache,
+  // so the protocol head changes once per model, not every turn.
+  async function refreshSlotCache(ctx: ExtensionContext): Promise<void> {
+    const origin = lmStudioOrigin(ctx);
+    if (!origin) {
+      state.slotCache = null;
+      return;
+    }
+    const modelId = String((ctx as any).model.id);
+    const key = `${origin}|${modelId}`;
+    const c = state.slotCache;
+    const ttl = c?.window === null ? SLOT_FAILURE_TTL_MS : SLOT_CACHE_TTL_MS;
+    if (c && c.key === key && Date.now() - c.at < ttl) return;
+    const get = async (route: string): Promise<any> => {
+      try {
+        const r = await fetch(origin + route, { signal: AbortSignal.timeout(SLOT_LOOKUP_TIMEOUT_MS) });
+        return r.ok ? await r.json() : null;
+      } catch {
+        return null; // not LM Studio, unreachable or slow: fail open to the whole window
+      }
+    };
+    const [v1, v0] = await Promise.all([get("/api/v1/models"), get("/api/v0/models")]);
+    const found = parseLoaded(v1, v0, modelId);
+    if (!found && c && c.key === key && c.window !== null) {
+      // A blip on refresh must not flip a known window back to the whole one: that would rewrite the cached system head twice.
+      // Keep the last good value and look again after the short failure TTL.
+      state.slotCache = { ...c, at: Date.now() - (SLOT_CACHE_TTL_MS - SLOT_FAILURE_TTL_MS) };
+      return;
+    }
+    const slots = found?.parallel ?? slotsSetting(ctx);
+    state.slotCache = found
+      ? {
+          key,
+          window: Math.floor(found.context / (slots ?? 1)),
+          note: `LM Studio loads ${Math.round(found.context / 1000)}k across ${slots ?? 1} slot(s)`,
+          at: Date.now(),
+        }
+      : { key, window: null, note: "", at: Date.now() };
+  }
+  function slotCacheNow(ctx: ExtensionContext): SlotCache | null {
+    const origin = lmStudioOrigin(ctx);
+    const c = state.slotCache;
+    return origin && c && c.window !== null && c.key === `${origin}|${(ctx as any).model.id}` ? c : null;
+  }
+  function windowNow(ctx: ExtensionContext): number {
+    return windowOf(ctx, slotCacheNow(ctx)?.window ?? null);
   }
 
   /** Session start: the file, when present, wins for the keys it sets. */
@@ -706,7 +823,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   function getBudgetMetrics(ctx: ExtensionContext) {
     const usage = ctx.getContextUsage?.();
-    const physicalWindow = windowOf(ctx);
+    const physicalWindow = windowNow(ctx);
     const budgetCeiling = ceilingOf(physicalWindow, state.persisted);
     const floor = currentFloor();
     // After a pi compaction pi reports tokens: null until the next response. Zero would hide
@@ -1352,9 +1469,19 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       return Array.isArray(c) && c.some((part: any) => typeof part?.text === "string" && part.text.includes(tag));
     });
   }
+  // Whether a custom message carrying `tag` sits since the context last shrank (read from the branch).
+  function customMessageSinceShrink(ctx: ExtensionContext, tag: string): boolean {
+    return sinceLastShrink(branchOf(ctx)).some((e) => {
+      if (e?.type !== "custom_message") return false;
+      const c = e.content;
+      if (typeof c === "string") return c.includes(tag);
+      return Array.isArray(c) && c.some((part: any) => typeof part?.text === "string" && part.text.includes(tag));
+    });
+  }
   function armRequestWatch(ctx: ExtensionContext, event: any): void {
     clearRequestWatch();
     state.measureTtft = false;
+    state.turnReplay = null;
     if (!state.persisted.enabled) return;
     if (!proposalList().length && state.persisted.cut) return; // already compacted: nothing left to apply
     if ((event as any)?.messageType !== "user") return;
@@ -1367,6 +1494,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.requestStartedAt = Date.now();
     const images = Array.isArray((event as any)?.images) ? (event as any).images : undefined;
     state.cacheTimeoutReplay = { prompt, images, messageType: (event as any)?.messageType };
+    state.turnReplay = prompt ? { prompt, images } : null; // what an overflow of this run's first request resends
     state.requestWatchTimer = setTimeout(() => {
       const replay = state.cacheTimeoutReplay;
       clearRequestWatch();
@@ -1392,6 +1520,38 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         replayWhenIdle(ctx, replay.prompt, replay.images);
       }
     }, timeoutMs);
+  }
+
+  // --- Overflow recovery: the server rejected the prompt as larger than its context ---
+  // Decided at agent end, because pi may retry the request first. Recovery applies the standby
+  // stack and resends the same prompt once on the smaller prefix (the same resend as the cold
+  // path). With no checkpoint on standby there is nothing smaller to send, so the model is told
+  // once, on its next turn, to checkpoint. A retry that overflows again stops there.
+  function recoverFromOverflow(ctx: ExtensionContext, replay: { prompt: string; images?: any[] } | null): void {
+    if (state.overflowRetried) {
+      state.overflowRetried = false;
+      ctx.ui?.notify?.(
+        "waypoint: the retried request was rejected as over the server's context size too. Run /waypoint checkpoint now, or start a fresh session.",
+        "warning"
+      );
+      return;
+    }
+    const cut = proposalList().length ? applyProposals(ctx, { deliver: false }) : null;
+    if (!cut) {
+      state.overflowNoticePending = true;
+      ctx.ui?.notify?.(
+        "waypoint: the server rejected the request as over its context size, and no checkpoint was on standby. The agent is asked to checkpoint on its next turn.",
+        "warning"
+      );
+      return;
+    }
+    if (!replay) {
+      ctx.ui?.notify?.("waypoint: the server rejected the request as over its context size. The checkpoint is applied; send your message again.", "warning");
+      return;
+    }
+    state.overflowRetried = true;
+    ctx.ui?.notify?.("waypoint: the server rejected the request as over its context size. Applied the checkpoint, resending on the smaller prefix.", "warning");
+    replayWhenIdle(ctx, replay.prompt, replay.images);
   }
 
   // A cold-cache retry resends the user's prompt, so the transcript holds
@@ -2022,7 +2182,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return [
       "Waypoint",
       `  State    ${state.persisted.enabled ? "ENABLED" : "DISABLED"}`,
-      `  Budget   ${renderBudgetBar(budgetPercent)} ${budgetPercent}%  (${tokens}/${Math.round(budgetCeiling)} tokens; window ${physicalWindow}, ceiling ${state.persisted.budgetTokens ? "override" : "window minus headroom"}) — ${tier}`,
+      `  Budget   ${renderBudgetBar(budgetPercent)} ${budgetPercent}%  (${tokens}/${Math.round(budgetCeiling)} tokens; window ${physicalWindow}${slotCacheNow(ctx) ? ` per slot, ${slotCacheNow(ctx)!.note}` : ""}, ceiling ${state.persisted.budgetTokens ? "override" : "window minus headroom"}) — ${tier}`,
       `  Goal     ${pinDesc} | anchor: ${anchor}`,
       `  KV       ${kv}/${MAX_KV_ENTRIES} notes | file: .pi/memory/${currentSessionId(ctx).replace(/[^a-zA-Z0-9_-]/g, "_")}.json`,
       `  Timers   wake every ${state.persisted.keepAwakeMinutes > 0 ? `${state.persisted.keepAwakeMinutes}m` : "off"} | wake once ${state.persisted.idleCompactMinutes > 0 ? `${state.persisted.idleCompactMinutes}m` : "off"} | settle ${state.persisted.settleCompact ? "on" : "off"}${deferDesc}`,
@@ -2217,7 +2377,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
         ensureGlobalWatchdog();
         updateFooterStatus(ctx);
         ctx.ui.notify(
-          `Waypoint ENABLED (ceiling ${Math.round(ceilingOf(windowOf(ctx), state.persisted) / 1000)}k tokens${state.persisted.anchorEntryId ? ", anchor: current turn" : ""}). /waypoint status for details, /waypoint help for usage.${seedNote}${goalNote}`,
+          `Waypoint ENABLED (ceiling ${Math.round(ceilingOf(windowNow(ctx), state.persisted) / 1000)}k tokens${state.persisted.anchorEntryId ? ", anchor: current turn" : ""}). /waypoint status for details, /waypoint help for usage.${seedNote}${goalNote}`,
           "info"
         );
         return;
@@ -2263,7 +2423,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       }
 
       if (sub === "budget") {
-        const window = windowOf(ctx);
+        const window = windowNow(ctx);
         const arg = (parts[1] || "").toLowerCase();
         if (!arg) {
           const cur = ceilingOf(window, state.persisted);
@@ -2646,6 +2806,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.persisted.cacheFloorTokens = FLOOR_BOOTSTRAP_TOKENS;
     state.persisted.floorCheckpointTokens = 0;
     if (state.persisted.enabled) saveState(ctx);
+    refreshSlotCache(ctx).catch(() => {}); // the next turn start awaits it again if this has not landed
   });
 
   // Timers belong to this session instance: a /reload, switch or exit must not let them
@@ -2684,6 +2845,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     adoptBranch(ctx, true);
+    await refreshSlotCache(ctx);
     const ps = proposalList();
     if (ps.some((p) => p.applyOnProposal)) {
       ctx.ui?.notify?.(
@@ -2710,6 +2872,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.criticalTaggedThisRun = false;
     state.isBusy = true;
     armRequestWatch(ctx, event);
+    await refreshSlotCache(ctx); // after the TTFT watch starts, so a lookup never counts as a slow first token
     state.lastActiveAt = Date.now();
     const prompt = (event as any)?.prompt;
     if (
@@ -2763,9 +2926,17 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     // block (with its model-relative ceiling line) is appended to the system prompt.
     const coldNotice = state.coldNoticePending && !proposalList().length && !state.persisted.cut;
     state.coldNoticePending = false;
+    const overflowNotice = state.overflowNoticePending && !customMessageSinceShrink(ctx, OVERFLOW_TAG);
+    state.overflowNoticePending = false;
     const blocks: string[] = [];
     if (budgetAlert) {
       blocks.push(`<waypoint_budget level="${level}">\n${budgetAlert}\n</waypoint_budget>`);
+    }
+    if (overflowNotice) {
+      blocks.push(
+        `${OVERFLOW_TAG}\nThe provider rejected your last request as larger than its context size, and no checkpoint was on standby to compact with. ` +
+          `Call \`checkpoint\` now (continueAfter: false, applyNow unset) so the next request can be compacted instead of rejected again.\n</waypoint_overflow>`
+      );
     }
     if (coldNotice) {
       blocks.push(
@@ -2774,11 +2945,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       );
     }
     return {
-      systemPrompt: (event.systemPrompt || "") + renderProtocolBlock(ctx, state.persisted),
+      systemPrompt: (event.systemPrompt || "") + renderProtocolBlock(windowNow(ctx), state.persisted),
       ...(blocks.length
         ? {
             message: {
-              customType: budgetAlert ? "waypoint_budget" : "waypoint_cache_miss",
+              customType: budgetAlert ? "waypoint_budget" : coldNotice ? "waypoint_cache_miss" : "waypoint_overflow",
               content: blocks.join("\n"),
               display: false,
               details: { tokens, budgetCeiling, budgetPercent, coldNotice, ...(level ? { level } : {}) }, // level: what budgetToldRank reads back
@@ -2899,9 +3070,14 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.lastActiveAt = Date.now();
     clearRequestWatch();
     state.cacheTimeoutReplay = null;
+    const overflow = state.overflowFailure;
+    state.overflowFailure = null;
+    state.turnReplay = null;
     updateFooterStatus(ctx);
 
     if (!state.persisted.enabled) return;
+    if (overflow) recoverFromOverflow(ctx, overflow.replay);
+    else state.overflowRetried = false; // a clean run: the next overflow gets its own retry
     const ps = proposalList();
     const p = latestProposal();
     if (p) {
@@ -2917,19 +3093,26 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   });
 
   pi.on("message_update", async (event: any, ctx) => {
-    if (!state.requestWatchArmed) return;
     const t = event?.assistantMessageEvent?.type;
     if (t === "text_delta" || t === "thinking_delta" || t === "toolcall_delta") {
-      noteFirstToken(ctx);
+      state.turnReplay = null; // a response has started: a later overflow is not this run's first request
+      if (state.requestWatchArmed) noteFirstToken(ctx);
     }
   });
 
   pi.on("message_end", async (event: any, ctx) => {
     const msg = event?.message;
     if (msg?.role !== "assistant") return;
+    if (msg.stopReason === "error" && OVERFLOW_ERROR.test(String(msg.errorMessage ?? ""))) {
+      // Held until agent end: pi may retry the request first, and the run's outcome decides.
+      state.overflowFailure = { replay: state.turnReplay };
+      return;
+    }
     // A failed attempt is not a first token: pi may auto-retry it within the same run, and
     // the watch must keep running across the backoff. Nor is its duration a warm sample.
     if (msg.stopReason === "error" || msg.stopReason === "aborted") return;
+    state.overflowFailure = null;
+    state.turnReplay = null; // a response came back: a later overflow in this run is not a first-request overflow
     measureFloorFrom(ctx, msg);
     if (state.requestWatchArmed) {
       // No streamed delta seen (or provider doesn't emit message_update): completion counts as first response.

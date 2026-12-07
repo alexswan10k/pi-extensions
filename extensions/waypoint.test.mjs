@@ -1587,5 +1587,165 @@ const setTokens = (s, tokens) => { s.ctx.getContextUsage = () => ({ contextWindo
   assert.equal(old.readMemory().budgetTokens, 77000, "a session's state under the old entry type is restored");
 }
 
+// ---- Phase 27: per-slot ceiling on a local LM Studio server -------------------
+// The endpoints are mocked through fetch. Loaded 400128 tokens, PARALLEL 4: each slot may use 100032.
+const LM_BASE = "http://localhost:1234/v1";
+const lmModel = { id: "qwen/qwen4-35b-a3b", provider: "lmstudio", baseUrl: LM_BASE, api: "openai-completions", contextWindow: 1048576 };
+const v1Loaded = { models: [{ key: "qwen/qwen4-35b-a3b", loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 400128, parallel: 4 } }] }] };
+const v0Loaded = { data: [{ id: "qwen/qwen4-35b-a3b", state: "loaded", loaded_context_length: 400128 }] };
+const realFetch = globalThis.fetch;
+let fetchUrls = [];
+function mockServer(routes, { down = false } = {}) {
+  fetchUrls = [];
+  globalThis.fetch = async (url, opts) => {
+    fetchUrls.push(new URL(url).pathname);
+    assert.ok(opts?.signal, "the lookup carries a timeout signal");
+    if (down) throw new TypeError("fetch failed");
+    const hit = routes[new URL(url).pathname];
+    if (!hit) return new Response("not found", { status: 404 });
+    return new Response(JSON.stringify(hit), { status: 200, headers: { "content-type": "application/json" } });
+  };
+}
+const settingsDir = path.join(dir, ".pi");
+const settingsPath = path.join(settingsDir, "waypoint.json");
+const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "base" }, s.ctx)).systemPrompt;
+{
+  // The v1 API reports the loaded context and parallel slots: the session gets its share, less headroom.
+  mockServer({ "/api/v1/models": v1Loaded, "/api/v0/models": v0Loaded });
+  const s = boot("sess-slots", { model: lmModel, window: 1048576 });
+  await s.events.session_start({}, s.ctx);
+  const head = await headOf(s);
+  assert.match(head, /Effective context budget: 90k tokens \(of the 100k-token model window\)/, "ceiling is 400128/4 minus headroom");
+  assert.equal(fetchUrls.filter((p) => p.endsWith("/api/v1/models")).length, 1, "the models endpoint is read once at session start");
+  assert.equal(await headOf(s), head, "the head is byte-stable across turns");
+  assert.equal(fetchUrls.length, 2, "no further lookup while the cache is fresh");
+  await s.commands["waypoint"].handler("status", s.ctx);
+  assert.match(notified(s), /per slot, LM Studio loads 400k across 4 slot/, "status says where the window came from");
+  await s.commands["waypoint"].handler("budget 50k", s.ctx);
+  assert.match(await headOf(s), /Effective context budget: 50k tokens/, "an explicit budget still wins over the slot share");
+}
+{
+  // Only the v0 API (no parallel count): the settings key supplies the slot count.
+  mockServer({ "/api/v0/models": v0Loaded });
+  fs.mkdirSync(settingsDir, { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify({ slots: 2 }));
+  const s = boot("sess-slots-v0", { model: lmModel, window: 1048576 });
+  await s.events.session_start({}, s.ctx);
+  assert.match(await headOf(s), /Effective context budget: 190k tokens \(of the 200k-token model window\)/, "400128/2 minus headroom");
+  fs.rmSync(settingsPath, { force: true });
+  const bare = boot("sess-slots-v0-bare", { model: lmModel, window: 1048576 });
+  await bare.events.session_start({}, bare.ctx);
+  assert.match(await headOf(bare), /Effective context budget: 390k tokens/, "no slot count anywhere: the loaded context, not the whole window");
+}
+{
+  // A server that cannot be reached fails open to the window, and the failure is not retried every turn.
+  mockServer({}, { down: true });
+  const s = boot("sess-slots-down", { model: { ...lmModel, baseUrl: "http://127.0.0.1:9/v1" }, window: 200000 });
+  await s.events.session_start({}, s.ctx);
+  assert.match(await headOf(s), /Effective context budget: 190k tokens \(of the 200k-token model window\)/, "unreachable: today's behaviour");
+  await headOf(s);
+  assert.equal(fetchUrls.length, 2, "a failed lookup is remembered for a minute, not repeated each turn");
+}
+{
+  // Cloud providers are never probed.
+  mockServer({ "/api/v1/models": v1Loaded });
+  const cloud = { id: "gpt-x", provider: "openai", baseUrl: "https://api.openai.com/v1", api: "openai-completions", contextWindow: 200000 };
+  const s = boot("sess-slots-cloud", { model: cloud, window: 200000 });
+  await s.events.session_start({}, s.ctx);
+  assert.equal(fetchUrls.length, 0, "no request leaves for a non-local provider");
+  assert.match(await headOf(s), /Effective context budget: 190k tokens/, "cloud: the window as before");
+}
+{
+  // A refresh that fails keeps the last good window, so the cached system head does not flip.
+  mockServer({ "/api/v1/models": v1Loaded, "/api/v0/models": v0Loaded });
+  const s = boot("sess-slots-blip", { model: lmModel, window: 1048576 });
+  await s.events.session_start({}, s.ctx);
+  const head = await headOf(s);
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 11 * 60_000; // the cache is stale
+    mockServer({}, { down: true });
+    assert.equal(await headOf(s), head, "a failed refresh keeps the known per-slot window");
+  } finally {
+    Date.now = realNow;
+  }
+}
+globalThis.fetch = realFetch;
+
+// ---- Phase 28: a context-overflow rejection is recovered, once -----------------
+const OVERFLOW = '500 {"message":"Context size has been exceeded.","type":"server_error"}';
+const failed = (errorMessage) => ({ message: { role: "assistant", content: [], stopReason: "error", errorMessage } });
+{
+  // A checkpoint is on standby: it is applied at agent end and the same prompt is resent on the smaller prefix.
+  const { s } = await coldSession("sess-overflow");
+  s.ctx.isIdle = () => true;
+  const clock = fakeClock();
+  try {
+    await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
+    await s.events.message_end(failed(OVERFLOW), s.ctx);
+    assert.equal(s.readMemory().cut, null, "the overflow is decided at agent end, not mid-run");
+    await s.events.agent_end({}, s.ctx);
+    assert.match(s.readMemory().cut?.checkpoint ?? "", /sess-overflow summary/, "the standby checkpoint is applied");
+    clock.fire(clock.pending(50)[0]);
+    assert.equal(s.sent.length, 1, "the prompt is resent once");
+    assert.equal(s.sent[0].msg, "next question", "the same prompt");
+
+    // The retry is rejected too: no second automatic retry.
+    await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next question" }, s.ctx);
+    await s.events.message_end(failed("maximum context length is 4096 tokens"), s.ctx);
+    await s.events.agent_end({}, s.ctx);
+    assert.equal(clock.pending(50).length, 0, "nothing scheduled after the retry fails");
+    assert.equal(s.sent.length, 1, "no second resend");
+    assert.match(notified(s), /rejected as over the server's context size too/, "the user is told to checkpoint");
+  } finally {
+    clock.restore();
+  }
+}
+for (const errorMessage of ["context length exceeded", "prompt is too long for this model"]) {
+  // The common equivalents of the same rejection are recognised too.
+  const { s } = await coldSession(`sess-overflow-${errorMessage.length}`);
+  s.ctx.isIdle = () => true;
+  const clock = fakeClock();
+  try {
+    await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+    await s.events.message_end(failed(errorMessage), s.ctx);
+    await s.events.agent_end({}, s.ctx);
+    clock.fire(clock.pending(50)[0]);
+    assert.equal(s.sent.length, 1, `${errorMessage}: recovered by resending once`);
+  } finally {
+    clock.restore();
+  }
+}
+{
+  // Any other error is not an overflow: no cut, no resend.
+  const { s } = await coldSession("sess-not-overflow");
+  await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+  await s.events.message_end(failed("Compute error."), s.ctx);
+  await s.events.agent_end({}, s.ctx);
+  assert.equal(s.readMemory().cut, null, "not an overflow: the checkpoint stays on standby");
+  assert.equal(s.readMemory().proposals.length, 1, "still proposed");
+  assert.equal(s.sent.length, 0, "nothing resent");
+}
+{
+  // No checkpoint on standby: nothing smaller can be sent, so the model is told once, on its next turn, to checkpoint.
+  const s = boot("sess-overflow-nocp", { tokens: 40000, branch: BRANCH.map((e) => ({ ...e })) });
+  await s.events.session_start({}, s.ctx);
+  s.ctx.isIdle = () => true;
+  await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+  await s.events.message_end(failed(OVERFLOW), s.ctx);
+  await s.events.agent_end({}, s.ctx);
+  assert.equal(s.sent.length, 0, "no resend without a smaller prefix");
+  assert.equal(s.readMemory().cut, null, "no cut");
+  assert.match(notified(s), /no checkpoint was on standby/, "the user is told why");
+
+  const next = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q2" }, s.ctx);
+  assert.equal(next.message?.customType, "waypoint_overflow", "the next turn carries the checkpoint request");
+  assert.match(next.message.content, /<waypoint_overflow>[\s\S]*Call `checkpoint` now/, "asks the model to checkpoint now");
+  s.branch.push({ type: "custom_message", customType: next.message.customType, content: next.message.content, id: "ov1", parentId: null });
+  const again = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q3" }, s.ctx);
+  assert.equal(again.message, undefined, "told once, not on every turn");
+}
+
+globalThis.fetch = realFetch;
 console.log("waypoint: all durability asserts pass");
 process.exit(0);
