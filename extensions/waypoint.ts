@@ -600,6 +600,12 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     };
     const [v1, v0] = await Promise.all([get("/api/v1/models"), get("/api/v0/models")]);
     const found = parseLoaded(v1, v0, modelId);
+    if (!found && c && c.key === key && c.window !== null) {
+      // A blip on refresh must not flip a known window back to the whole one: that would rewrite the cached system head twice.
+      // Keep the last good value and look again after the short failure TTL.
+      state.slotCache = { ...c, at: Date.now() - (SLOT_CACHE_TTL_MS - SLOT_FAILURE_TTL_MS) };
+      return;
+    }
     const slots = found?.parallel ?? slotsSetting(ctx);
     state.slotCache = found
       ? {

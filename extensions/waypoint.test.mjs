@@ -1655,6 +1655,21 @@ const headOf = async (s) => (await s.events.before_agent_start({ systemPrompt: "
   assert.equal(fetchUrls.length, 0, "no request leaves for a non-local provider");
   assert.match(await headOf(s), /Effective context budget: 190k tokens/, "cloud: the window as before");
 }
+{
+  // A refresh that fails keeps the last good window, so the cached system head does not flip.
+  mockServer({ "/api/v1/models": v1Loaded, "/api/v0/models": v0Loaded });
+  const s = boot("sess-slots-blip", { model: lmModel, window: 1048576 });
+  await s.events.session_start({}, s.ctx);
+  const head = await headOf(s);
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 11 * 60_000; // the cache is stale
+    mockServer({}, { down: true });
+    assert.equal(await headOf(s), head, "a failed refresh keeps the known per-slot window");
+  } finally {
+    Date.now = realNow;
+  }
+}
 globalThis.fetch = realFetch;
 
 // ---- Phase 28: a context-overflow rejection is recovered, once -----------------
