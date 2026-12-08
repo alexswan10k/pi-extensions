@@ -275,6 +275,7 @@ interface CutSnapshot {
   prefixCount: number;
   anchorRole: string;
   anchorSample: string;
+  anchorId?: string; // source entry of the anchor message; text alone can match a repeat after a shift
 }
 
 interface PendingCompaction {
@@ -302,6 +303,7 @@ interface CutCheckpoint {
   prefixCount: number; // visible (non-system) messages in context at cut time
   anchorRole: string; // role of the last visible message included in the cut
   anchorSample: string; // its last ~200 chars, for validation before eliding
+  anchorId?: string; // source entry id of the anchor message (absent on cuts made before ids were recorded)
   createdAt: string;
 }
 
@@ -475,6 +477,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                         prefixCount: Math.max(0, Math.floor(Number(rawProp.snapshot.prefixCount))),
                         anchorRole: typeof rawProp.snapshot.anchorRole === "string" ? rawProp.snapshot.anchorRole : "",
                         anchorSample: typeof rawProp.snapshot.anchorSample === "string" ? rawProp.snapshot.anchorSample : "",
+                        anchorId: typeof rawProp.snapshot.anchorId === "string" ? rawProp.snapshot.anchorId : undefined,
                       }
                     : undefined,
                 proposedAt: String(rawProp.proposedAt || new Date().toISOString()),
@@ -503,6 +506,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
                 prefixCount: Math.max(0, Math.floor(Number(rawCut.prefixCount))),
                 anchorRole: rawCut.anchorRole,
                 anchorSample: rawCut.anchorSample,
+                anchorId: typeof rawCut.anchorId === "string" ? rawCut.anchorId : undefined,
                 createdAt:
                   typeof rawCut.createdAt === "string" ? rawCut.createdAt : new Date().toISOString(),
               }
@@ -897,6 +901,16 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   function postCutEstimate(ctx: ExtensionContext): number | null {
     const cut = state.persisted.cut;
     if (!cut || !state.persisted.usageStaleSinceCut) return null;
+    const projected = projectedMessages(ctx);
+    if (projected) {
+      if (projected.length < cut.prefixCount) return null;
+      let tail = 0;
+      for (const m of projected.slice(cut.prefixCount)) {
+        if (m.role === "assistant" && (m.stopReason === "aborted" || m.stopReason === "error")) continue;
+        tail += estimateTextTokens(messageSample(m), imageCount(m.content));
+      }
+      return currentFloor() + tail;
+    }
     const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
     const visible = branch.filter(isVisibleEntry);
     if (visible.length < cut.prefixCount) return null; // boundary no longer lines up: pi's figure is the truth
@@ -1241,11 +1255,52 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return e.type === "custom_message" || e.type === "branch_summary" || e.type === "compaction";
   }
 
-  function answeredBoundary(visible: any[]): number {
+  // The messages pi sends for this branch: context edits applied (a null replacement removes its
+  // target) and compaction projected, each with the id of the entry it came from. Boundaries are
+  // counted on this list, the same one the `context` hook receives. Counting raw branch entries
+  // drifts by one per removed entry, and every cut recorded after such an edit then fails. Null when
+  // pi exposes no projection.
+  function projectedWithIds(ctx: ExtensionContext): { messages: any[]; ids: string[] } | null {
+    try {
+      const sm: any = ctx.sessionManager;
+      if (typeof sm?.buildSessionProjection !== "function") return null;
+      const entries = sm.buildSessionProjection()?.entries;
+      if (!Array.isArray(entries)) return null;
+      const messages: any[] = [];
+      const ids: string[] = [];
+      for (const entry of entries) {
+        const id = String(entry?.sourceEntry?.id ?? "");
+        for (const m of entry?.messages ?? []) {
+          if (m?.role === "system") continue;
+          messages.push(m);
+          ids.push(id);
+        }
+      }
+      return { messages, ids };
+    } catch {
+      return null;
+    }
+  }
+  function projectedMessages(ctx: ExtensionContext): any[] | null {
+    return projectedWithIds(ctx)?.messages ?? null;
+  }
+
+  // A cut's boundary still sits on the same message: same role and text, and, when the cut recorded
+  // an anchor id, the same source entry. Text alone can match a repeated message after an earlier one
+  // is removed; the entry id cannot.
+  function boundaryMatches(ctx: ExtensionContext, msgs: any[], b: CutSnapshot): boolean {
+    if (!boundaryIntact(msgs, b)) return false;
+    if (!b.anchorId) return true;
+    const projected = projectedWithIds(ctx);
+    if (!projected) return true;
+    return projected.ids[b.prefixCount - 1] === b.anchorId;
+  }
+
+  // The length of the leading run of messages after which no tool call is still waiting for its result.
+  function answeredBoundaryMessages(list: any[]): number {
     const open = new Set<string>();
     let safe = 0;
-    visible.forEach((e, i) => {
-      const m = e?.type === "message" ? e.message : null;
+    list.forEach((m, i) => {
       // A user message means the model is answering that, so an earlier tool call with no result is orphaned.
       if (m?.role === "user") open.clear();
       if (m?.role === "assistant" && Array.isArray(m.content)) {
@@ -1258,7 +1313,23 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return safe;
   }
 
+  function anchorOfMessages(list: any[]): { role: string; sample: string } | null {
+    const m = list[list.length - 1];
+    return m ? { role: m.role, sample: messageSample(m).slice(-200) } : null;
+  }
+
+  function answeredBoundary(visible: any[]): number {
+    return answeredBoundaryMessages(visible.map((e) => (e?.type === "message" ? e.message : { role: "custom" })));
+  }
+
   function branchSnapshot(ctx: ExtensionContext): CutSnapshot | null {
+    const projected = projectedWithIds(ctx);
+    if (projected) {
+      const prefixCount = answeredBoundaryMessages(projected.messages);
+      const anchor = prefixCount > 0 ? anchorOfMessages(projected.messages.slice(0, prefixCount)) : null;
+      const anchorId = prefixCount > 0 ? projected.ids[prefixCount - 1] : undefined;
+      return anchor ? { prefixCount, anchorRole: anchor.role, anchorSample: anchor.sample, anchorId } : null;
+    }
     const branch: any[] = ctx.sessionManager?.getBranch?.() ?? [];
     const visible = branch.filter(isVisibleEntry);
     const prefixCount = answeredBoundary(visible);
@@ -1355,7 +1426,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       ctx.ui?.notify?.("Self-compaction: history is empty — nothing to cut.", "info");
       return null;
     }
-    if (opts.body && !boundaryIntact(opts.body, snap)) {
+    if (opts.body && !boundaryMatches(ctx, opts.body, snap)) {
       saveState(ctx);
       updateFooterStatus(ctx);
       ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was dropped and the history is sent in full.", "warning");
@@ -1364,7 +1435,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
     const { checkpoint, kvKeys, degraded } = renderCheckpoint(ctx, job);
     const createdAt = new Date().toISOString();
-    const cut: CutCheckpoint = { checkpoint, prefixCount: snap.prefixCount, anchorRole: snap.anchorRole, anchorSample: snap.anchorSample, createdAt };
+    const cut: CutCheckpoint = { checkpoint, prefixCount: snap.prefixCount, anchorRole: snap.anchorRole, anchorSample: snap.anchorSample, anchorId: snap.anchorId, createdAt };
     state.persisted.cut = cut;
     state.persisted.overBudgetTurns = 0;
     state.persisted.settleCompacted = true;
@@ -1599,7 +1670,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const n = proposalList().length;
       // Flip compaction on now: the cut is recorded before the abort, so the retry
       // (and every request after it) goes out as [system + checkpoint + tail].
-      if (!applyProposals(ctx, { deliver: false })) return; // nothing was cut: a retry would be just as slow — let it run
+      // The boundary is checked against what pi sends now: a cut that cannot match is not applied,
+      // and the slow request runs on (a retry would be just as slow).
+      if (!applyProposals(ctx, { deliver: false, body: projectedMessages(ctx) ?? undefined })) return;
       ctx.ui?.notify?.(
         `Cache looks cold (no first token in ${Math.round(timeoutMs / 1000)}s). Aborted, applied ${n > 1 ? `${n} rolled-up checkpoints` : "the checkpoint"}, retrying compacted.`,
         "warning"
@@ -1625,11 +1698,14 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       );
       return;
     }
-    const cut = proposalList().length ? applyProposals(ctx, { deliver: false }) : null;
+    const hadStanding = proposalList().length > 0;
+    const cut = hadStanding ? applyProposals(ctx, { deliver: false, body: projectedMessages(ctx) ?? undefined }) : null;
     if (!cut) {
       state.overflowNoticePending = true;
       ctx.ui?.notify?.(
-        "waypoint: the server rejected the request as over its context size, and no checkpoint was on standby. The agent is asked to checkpoint on its next turn.",
+        hadStanding
+          ? "waypoint: the server rejected the request as over its context size. The checkpoint on standby could not be applied to the current transcript, so it was dropped. The agent is asked to checkpoint on its next turn."
+          : "waypoint: the server rejected the request as over its context size, and no checkpoint was on standby. The agent is asked to checkpoint on its next turn.",
         "warning"
       );
       return;
@@ -3119,7 +3195,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       const collapsed = collapseRetriedPrompts(msgs);
       return collapsed === msgs ? undefined : { messages: collapsed };
     }
-    if (boundaryIntact(msgs, cut)) {
+    if (boundaryMatches(ctx, msgs, cut)) {
       // Collapse after slicing: the cut's prefixCount indexes the raw transcript.
       const tail = collapseRetriedPrompts(msgs.slice(cut.prefixCount));
       noteElidedRequest(cut, tail);
