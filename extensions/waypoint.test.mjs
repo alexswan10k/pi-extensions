@@ -56,6 +56,8 @@ function boot(sessionId, { tokens = 1000, branch: given, model, window, probe, c
 			getSessionId: () => sessionId,
 			getSessionFile: () => path.join(dir, `${sessionId}.jsonl`),
 			getBranch: () => branch,
+			// What pi sends: the visible branch minus entries whose context edit has a null replacement.
+			buildSessionProjection: () => projectBranch(branch),
 		},
 		getContextUsage: () => ({ contextWindow: window ?? model?.contextWindow ?? 100000, tokens }),
 		abort: () => { abortCalls.push(Date.now()); },
@@ -77,6 +79,20 @@ function boot(sessionId, { tokens = 1000, branch: given, model, window, probe, c
 		return e ? JSON.parse(JSON.stringify(e.data)) : {};
 	};
 	return { ctx, tools, commands, events, notifyLog, sent, activeTools, memoryFile, readMemory, confirmQueue, confirmCalls, selectQueue, inputQueue, abortCalls, branch };
+}
+// pi's projection of a branch: one row per entry with the messages it projects to (none when a
+// context edit with a null replacement removes it), each row keyed by its source entry.
+function projectBranch(branch) {
+	const removed = new Set(branch.filter((e) => e.type === "context_edit" && e.replacement === null).map((e) => e.targetId));
+	const entries = [];
+	for (const e of branch) {
+		if (e.type === "message" && e.message?.role !== "system") {
+			entries.push({ sourceEntry: e, messages: removed.has(e.id) ? [] : [e.message] });
+		} else if (e.type === "custom_message") {
+			entries.push({ sourceEntry: e, messages: [{ role: "custom", content: e.content }] });
+		}
+	}
+	return { entries, messages: entries.flatMap((x) => x.messages) };
 }
 const toolCall = (s, name) => s.events.tool_call({ toolName: name }, s.ctx);
 const notified = (s) => s.notifyLog.join("\n---\n");
@@ -1823,6 +1839,98 @@ for (const errorMessage of ["context length exceeded", "prompt is too long for t
   s.branch.push({ type: "custom_message", customType: next.message.customType, content: next.message.content, id: "ov1", parentId: null });
   const again = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q3" }, s.ctx);
   assert.equal(again.message, undefined, "told once, not on every turn");
+}
+
+// Context edits: pi leaves a null-replacement target out of what it sends, so raw branch positions
+// and request positions disagree. A cut must be counted on what pi sends, or it never matches and
+// the cold-cache replay drops it, sending the full history (the failure seen in a live session).
+{
+	const branch = [];
+	for (let i = 0; i < 40; i++) {
+		branch.push({ id: `m${i}`, type: "message", message: i % 2 ? { role: "assistant", content: `answer ${i}` } : { role: "user", content: `question ${i}` } });
+	}
+	branch.push({ id: "ce1", type: "context_edit", targetId: "m2", replacement: null });
+	branch.push({ id: "ce2", type: "context_edit", targetId: "m3", replacement: null });
+	const s = boot("sess-edit-boundary", { tokens: 40000, branch });
+	await s.events.session_start({}, s.ctx);
+	await s.tools.checkpoint.execute("eb-cp", { summary: "edit summary", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.events.agent_end({}, s.ctx);
+	assert.equal(s.readMemory().proposals?.length, 1, "checkpoint proposed after the edits");
+	s.ctx.isIdle = () => true;
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "next" }, s.ctx);
+		branch.push({ id: "m40", type: "message", message: { role: "user", content: "next" } }); // pi appends the prompt
+		const watch = clock.pending(10000)[0];
+		clock.now += 10001;
+		clock.fire(watch);
+		assert.equal(s.abortCalls.length, 1, "cold first token aborts and retries compacted");
+		assert.ok(s.readMemory().cut, "the cut is applied at the timeout");
+		const sent = projectBranch(branch).messages;
+		const out = await s.events.context({ messages: sent }, s.ctx);
+		assert.ok(out?.messages, "the retried request is elided at the boundary");
+		assert.ok(out.messages.length - 1 < sent.length - 30, "the history before the boundary is gone");
+		assert.ok(s.readMemory().cut, "the working cut survives the retry");
+	} finally {
+		clock.restore();
+	}
+}
+
+// A proposal whose boundary no longer matches what pi sends (an edit landed before it) must not
+// trigger the cold-cache abort: nothing can be cut, so a retry would be just as slow.
+{
+	const branch = [];
+	for (let i = 0; i < 40; i++) {
+		branch.push({ id: `n${i}`, type: "message", message: i % 2 ? { role: "assistant", content: `reply ${i}` } : { role: "user", content: `ask ${i}` } });
+	}
+	const s = boot("sess-stale-proposal", { tokens: 40000, branch });
+	await s.events.session_start({}, s.ctx);
+	await s.tools.checkpoint.execute("sp-cp", { summary: "stale summary", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.events.agent_end({}, s.ctx);
+	branch.push({ id: "ce9", type: "context_edit", targetId: "n5", replacement: null }); // lands before the boundary
+	s.ctx.isIdle = () => true;
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "again" }, s.ctx);
+		branch.push({ id: "n40", type: "message", message: { role: "user", content: "again" } });
+		const watch = clock.pending(10000)[0];
+		clock.now += 10001;
+		clock.fire(watch);
+		assert.equal(s.abortCalls.length, 0, "a boundary that cannot apply does not abort the slow request");
+		assert.equal(s.readMemory().cut, null, "nothing is cut from a mismatched boundary");
+	} finally {
+		clock.restore();
+	}
+}
+
+// Text alone can match a repeated message after an earlier one is removed. The cut must be tied to
+// its source entry: here the repeat "continue" that the cut was made on is still in the list, but
+// shifted, and a text-only check would elide the wrong message.
+{
+	const branch = [
+		{ id: "r0", type: "message", message: { role: "user", content: "fix the build" } },
+		{ id: "r1", type: "message", message: { role: "assistant", content: "Looking" } },
+		{ id: "r2", type: "message", message: { role: "user", content: "continue" } },
+	];
+	const s = boot("sess-repeat-anchor", { tokens: 40000, branch });
+	await s.events.session_start({}, s.ctx);
+	await s.tools.checkpoint.execute("ra-cp", { summary: "repeat summary", continueAfter: false }, undefined, undefined, s.ctx);
+	await s.events.agent_end({}, s.ctx);
+	branch.push({ id: "r3", type: "message", message: { role: "user", content: "continue" } });
+	branch.push({ id: "r4", type: "message", message: { role: "assistant", content: "Done" } });
+	branch.push({ id: "rce", type: "context_edit", targetId: "r0", replacement: null }); // shifts everything left
+	s.ctx.isIdle = () => true;
+	const clock = fakeClock();
+	try {
+		await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "again" }, s.ctx);
+		const watch = clock.pending(10000)[0];
+		clock.now += 10001;
+		clock.fire(watch);
+		assert.equal(s.readMemory().cut, null, "a boundary on a shifted repeat is not applied");
+		assert.equal(s.abortCalls.length, 0, "and the slow request is not aborted for it");
+	} finally {
+		clock.restore();
+	}
 }
 
 globalThis.fetch = realFetch;
