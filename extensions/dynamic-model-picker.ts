@@ -339,7 +339,7 @@ async function probeStrataHealth(
 }
 
 function modelMetaFromRow(row: any): Partial<DiscoveredModel> {
-	const contextWindow = row.context_length || row.max_context_length || row.contextWindow || row.loaded_instances?.[0]?.config?.context_length;
+	const contextWindow = row.context_length || row.max_context_length || row.contextWindow || row.meta?.n_ctx || row.loaded_instances?.[0]?.config?.context_length;
 	const input = Array.isArray(row.input) ? row.input.filter((i: any) => i === "text" || i === "image") : row.capabilities?.vision ? ["text", "image"] : undefined;
 	const cost = row.cost && typeof row.cost === "object" ? row.cost : undefined;
 	const compat = row.compat && typeof row.compat === "object" ? row.compat : undefined;
@@ -363,7 +363,7 @@ function hasExplicitLoadSignal(row: any): boolean {
 }
 
 export function parseModels(source: Source, data: any): DiscoveredModel[] {
-	const rows: any[] = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
+	const rows: any[] = source.type === "strata" && Array.isArray(data?.data) && data.data.length ? data.data : Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
 	const models: DiscoveredModel[] = [];
 	const hasAnyLoadSignal = rows.some((row) => hasExplicitLoadSignal(row));
 	for (const row of rows) {
@@ -379,7 +379,7 @@ export function parseModels(source: Source, data: any): DiscoveredModel[] {
 		} else {
 			id = row.id || row.key;
 			const explicit = hasExplicitLoadSignal(row);
-			loaded = explicit || ((source.type === "openai" || isLlamaCppLike(source)) && !hasAnyLoadSignal);
+			loaded = explicit || ((source.type === "openai" || isStrataLike(source) || isLlamaCppLike(source)) && !hasAnyLoadSignal);
 		}
 		if (!loaded || typeof id !== "string" || !id) continue;
 		models.push({ id, loaded: true, available: true, ...modelMetaFromRow(row) });

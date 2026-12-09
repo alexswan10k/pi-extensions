@@ -71,6 +71,12 @@ assert.deepEqual(
 	}).map((m) => m.id),
 	["inkling-4b"],
 );
+const llamaCpp = mod.parseModels(strataSource, {
+	models: [{ name: "qwen4-35b-a3b", model: "qwen4-35b-a3b", type: "model" }],
+	data: [{ id: "qwen4-35b-a3b", object: "model", meta: { n_ctx: 131072 } }],
+});
+assert.deepEqual(llamaCpp.map((m) => m.id), ["qwen4-35b-a3b"], "llama.cpp data rows are loaded");
+assert.equal(llamaCpp[0].contextWindow, 131072, "llama.cpp n_ctx sets context window");
 
 const stub = stubFetch();
 stub.routes.set("http://un:8888/api/inference/loaded-models", () =>
