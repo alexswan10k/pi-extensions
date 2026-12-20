@@ -234,8 +234,8 @@ try {
 const cand = (id, provider, contextWindow) => ({ model: { provider, id }, discovered: { id, ...(contextWindow ? { contextWindow } : {}) }, source: { provider }, base: "http://x", order: 0 });
 assert.equal(mod.keepCachedModel("user", { provider: "lmstudio", id: "qwen3.8-9b" }, [cand("qwen3.8-9b", "lmstudio")]), true);
 assert.equal(mod.keepCachedModel("user", { provider: "lmstudio", id: "qwen3.8-9b" }, [cand("unsloth/27b", "unsloth")]), false);
-assert.equal(mod.keepCachedModel("continuation", { provider: "x", id: "y" }, []), true);
-assert.equal(mod.keepCachedModel("retry", { provider: "x", id: "y" }, []), true);
+assert.equal(mod.keepCachedModel("continuation", { provider: "x", id: "y" }, []), false, "an unloaded follow-up is not kept");
+assert.equal(mod.keepCachedModel("retry", { provider: "x", id: "y" }, []), false, "an unloaded retry model is not kept");
 assert.equal(mod.keepCachedModel("user", undefined, []), false);
 assert.equal(mod.isVirtual({ api: "pi-virtual" }), true);
 assert.equal(mod.isVirtual({ provider: "dynamic", id: "auto" }), true);
@@ -268,7 +268,10 @@ routerFetch.routes.set("http://un:8888/api/inference/loaded-models", () =>
 	routerFetch.ok({ data: [{ id: "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", loaded: true, context_length: 32768 }] }),
 );
 routerFetch.routes.set("http://ls:1234/api/v1/models", () =>
-	routerFetch.ok({ models: [{ type: "llm", key: "qwen3.8-9b", loaded_instances: [{ config: { context_length: 32768 } }] }] }),
+	routerFetch.ok({ models: [
+		{ type: "llm", key: "qwen3.8-9b", loaded_instances: [{ config: { context_length: 32768 } }] },
+		{ type: "llm", key: "think-9b", loaded_instances: [{ config: { context_length: 32768 } }] },
+	] }),
 );
 const routerRegistry = [
 	{ provider: "unsloth", id: "unsloth/GLM-5.3-Flash-GGUF", name: "GLM", input: ["text"], cost: {}, contextWindow: 128000, maxTokens: 32000 },
@@ -307,21 +310,31 @@ try {
 	assert.equal(cached.thinkingLevel, "off", "a new user turn takes the thinking level selected now");
 	const continued = await router.route(request("continuation", fourteenB), routerCtx);
 	assert.equal(continued.thinkingLevel, "off", "a non-reasoning routed model is clamped to off");
+	assert.equal(continued.model.id, "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", "a follow-up re-routes when the previous model is no longer loaded");
 	const reasoningModel = { provider: "lmstudio", id: "think-9b", reasoning: true };
 	const sameTurn = await router.route({ ...request("continuation", reasoningModel), previous: { model: reasoningModel, thinkingLevel: "medium" } }, routerCtx);
+	assert.equal(sameTurn.model.id, "think-9b", "a loaded follow-up model stays on the turn");
 	assert.equal(sameTurn.thinkingLevel, "medium", "a follow-up keeps the level its turn started with");
 	assert.equal(mod.levelFor({ reasoning: true, thinkingLevelMap: { medium: null, low: "low" } }, "medium"), "low", "unsupported level steps down");
 	assert.equal(mod.levelFor({ reasoning: false }, "high"), "off", "non-reasoning model is off");
 	assert.equal(mod.levelFor({ reasoning: true }, "xhigh"), "xhigh", "supported level passes through");
-	assert.equal(continued.model, fourteenB, "tool follow-ups stay on the model that handled the turn");
-	const retried = await router.route(request("retry", nineB, fourteenB), routerCtx);
-	assert.equal(retried.model, fourteenB, "retries stay on the failed model");
+	const think9b = routerCtx.modelRegistry.find("lmstudio", "think-9b");
+	const retried = await router.route(request("retry", nineB, think9b), routerCtx);
+	assert.equal(retried.model.id, "think-9b", "a loaded failed model is retried");
+	const retriedUnloaded = await router.route(request("retry", nineB, fourteenB), routerCtx);
+	assert.equal(retriedUnloaded.model, nineB, "an unloaded failed model is replaced by the loaded previous model");
 	const direct = await router.route(request("direct", nineB), routerCtx);
 	assert.equal(direct.model, nineB, "direct requests keep a loaded previous model too");
+	const resumed = await router.route(request("user", fourteenB), routerCtx);
+	assert.equal(resumed.model.id, "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", "a user turn never keeps an unloaded previous model");
 
 	routerFetch.routes.clear();
-	const fallback = await router.route(request("user"), routerCtx);
-	assert.equal(fallback.model.id, "unsloth/GLM-5.3-Flash-GGUF", "no servers: fall back to a physical catalog model");
+	await assert.rejects(() => router.route(request("user"), routerCtx), /no loaded model available|unavailable/, "no servers: never falls back to a static catalog model");
+	routerFetch.routes.set("http://ls:1234/api/v1/models", () => routerFetch.ok({ models: [
+		{ type: "llm", key: "qwen3.8-9b", loaded_instances: [] },
+		{ type: "llm", key: "gone-14b", loaded_instances: [] },
+	] }));
+	await assert.rejects(() => router.route(request("user", fourteenB), routerCtx), /no loaded model available|unavailable/, "a resumed conversation never picks an unloaded LM Studio model");
 } finally {
 	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
 }
@@ -342,6 +355,75 @@ try {
 	assert.equal(lmCalls, 1, "discovery is cached across requests within the TTL");
 } finally {
 	delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
+}
+
+// LM Studio auto-load: only an explicitly whitelisted previous model is loaded
+{
+	let lmLoaded = false;
+	const autoFetch = stubFetch();
+	autoFetch.routes.set("http://127.0.0.1:1234/api/v1/models", () =>
+		autoFetch.ok({ models: [
+			{ type: "llm", key: "qwen/qwen3.8-27b", loaded_instances: lmLoaded ? [{ config: { context_length: 65536 } }] : [] },
+			{ type: "llm", key: "mistral-large-4-1t-a52b", loaded_instances: [] },
+		] }),
+	);
+	const autoConfig = path.join(home, "autoload.json");
+	fs.writeFileSync(autoConfig, JSON.stringify({
+		sources: [
+			{ type: "unsloth", provider: "unsloth", url: "http://un:8888/v1", token: "key" },
+			{ type: "lmstudio", provider: "lmstudio", url: "http://127.0.0.1:1234" },
+		],
+		autoLoad: ["qwen/qwen3.8-27b"],
+	}));
+	assert.deepEqual(mod.resolveAutoLoad({ homeDir: home, configPath: autoConfig }), ["qwen/qwen3.8-27b"]);
+	process.env.DYNAMIC_MODEL_PICKER_CONFIG = autoConfig;
+	const autoRegistry = [];
+	const autoPi = {
+		registerProvider: (name, config) => {
+			for (const model of config.models) {
+				if (!autoRegistry.some((m) => m.provider === name && m.id === model.id)) autoRegistry.push({ ...model, provider: name });
+			}
+		},
+	};
+	const autoCtx = {
+		model: { provider: "dynamic", id: "auto", api: "pi-virtual" },
+		modelRegistry: {
+			find: (provider, id) => autoRegistry.find((m) => m.provider === provider && m.id === id),
+			getAll: () => autoRegistry,
+		},
+	};
+	const loadCalls = [];
+	const loadStub = async (source, key) => {
+		loadCalls.push({ provider: source.provider, key });
+		if (key === "qwen/qwen3.8-27b") {
+			lmLoaded = true;
+			return { ok: true };
+		}
+		return { ok: false, detail: "not allowed" };
+	};
+	const autoRouter = mod.virtualModelDefinition(autoPi, autoFetch.fetchImpl, 0, loadStub);
+	const qwen = { provider: "lmstudio", id: "qwen/qwen3.8-27b" };
+	const mistral = { provider: "lmstudio", id: "mistral-large-4-1t-a52b" };
+	const autoRequest = (previous) => ({
+		model: autoCtx.model,
+		thinkingLevel: "off",
+		reason: "user",
+		previous: { model: previous, thinkingLevel: "off" },
+		messages: [],
+	});
+	try {
+		const routed = await autoRouter.route(autoRequest(qwen), autoCtx);
+		assert.equal(routed.model.id, "qwen/qwen3.8-27b", "whitelisted previous LM Studio model is auto-loaded and routed");
+		assert.deepEqual(loadCalls, [{ provider: "lmstudio", key: "qwen/qwen3.8-27b" }], "lms load is called for the whitelisted previous key");
+		const again = await autoRouter.route(autoRequest(qwen), autoCtx);
+		assert.equal(again.model.id, "qwen/qwen3.8-27b");
+		assert.equal(loadCalls.length, 1, "an already loaded model is not loaded again");
+		lmLoaded = false;
+		await assert.rejects(() => autoRouter.route(autoRequest(mistral), autoCtx), /no loaded model available|unavailable/);
+		assert.equal(loadCalls.length, 1, "an unwhitelisted model is never auto-loaded");
+	} finally {
+		delete process.env.DYNAMIC_MODEL_PICKER_CONFIG;
+	}
 }
 
 process.env.DYNAMIC_MODEL_PICKER_CONFIG = integrationConfig;

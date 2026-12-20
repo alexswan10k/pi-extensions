@@ -372,7 +372,8 @@ Sources default to Unsloth Studio (`http://127.0.0.1:8888/v1`, key taken from
     },
     { "type": "llamacpp", "provider": "llamacpp", "url": "http://127.0.0.1:8080/v1" },
     { "type": "openai", "provider": "my-server", "url": "http://localhost:8000/v1", "token": "$MY_KEY" }
-  ]
+  ],
+  "autoLoad": ["qwen/qwen3.8-27b"]
 }
 ```
 
@@ -382,6 +383,8 @@ and `${ENV}` references. Sources support `healthPath`, `modelsPath`, `chatPath`,
 `/models` and accepts rows with `loaded: true` or `status.value === "loaded"`. `strata`/`unbiasedstrata`
 use `GET /health` readiness, `GET /v1/models` when exposed, and fallback to configured static models.
 
+The optional top-level `autoLoad` is an allowlist of exact LM Studio model keys. On a user turn in a resumed conversation, if the previous model is listed and LM Studio is local, the router runs `~/.lmstudio/bin/lms load <key> --yes` (override the CLI with `LM_STUDIO_CLI`), re-discovers, and routes to it. Models not on the allowlist are never auto-loaded, so large models stay manual.
+
 `strata`/`unbiasedstrata` sources target a single-instance Strata server (default `http://127.0.0.1:18092/v1`, one active model per 8GB GPU). Discovery probes `GET /health`, then `GET /v1/models` when available; if `/v1/models` is absent, it falls back to configured `models`/`aliases` and marks only the currently loaded/available model selectable. Strata model metadata is preserved on registration (`reasoning`, `input`, `contextWindow`, `maxTokens`, `compat`, `samplingParams`, `cost`, `headers`).
 
 `llamacpp`/`llama.cpp` sources target a single loaded llama-server (default `http://127.0.0.1:8080/v1`). If `/v1/models` omits load signals (common for raw llama.cpp), API presence is treated as usable when unambiguous; `/health` is probed as fallback.
@@ -390,12 +393,15 @@ use `GET /health` readiness, `GET /v1/models` when exposed, and fallback to conf
 
 Select `/model dynamic/auto` (or set `"defaultModel": "dynamic/auto"`) to keep
 the selection live: the virtual model routes each request to a physical loaded
-model, so the startup switch is skipped while it is selected. Routes run on user
-turns and direct requests (e.g. compaction summaries), with a five-second
-discovery cache. A model that already answered is kept when it is still loaded —
-cache beats a slightly bigger model — and tool follow-ups (`continuation`) and
-retries stay on the model that handled the turn. If nothing is loaded, it falls
-back to the previous model or the first physical model in pi's catalog. A prompt
+model, so the startup switch is skipped while it is selected. Routes run with a
+five-second discovery cache. A model that already answered is kept while the
+server still reports it loaded — cache beats a slightly bigger model — and tool
+follow-ups (`continuation`) and retries stay on the model that handled the turn
+only while it is still loaded; otherwise they re-route to a loaded model. Only
+loaded models are eligible: if nothing is loaded, routing fails with an error
+instead of falling back to a previous or static catalog model. If the previous
+LM Studio model is on the `autoLoad` allowlist, it is loaded explicitly first;
+otherwise the user must load it. A prompt
 that will not fit the routed model's context is sent to the loaded model with
 the largest window instead, and a `Context size has been exceeded` retry re-routes.
 LM Studio's context is divided by its `parallel` slot count (a 64k instance with

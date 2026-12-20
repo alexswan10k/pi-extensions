@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -263,6 +264,16 @@ export function resolveSources(options: ResolveOptions = {}): Source[] {
 		return explicit;
 	}
 	return defaults;
+}
+
+export function resolveAutoLoad(options: ResolveOptions = {}): string[] {
+	const home = options.homeDir || os.homedir();
+	const dir = agentDir(home);
+	const configPath = options.configPath || process.env.DYNAMIC_MODEL_PICKER_CONFIG || path.join(dir, "dynamic-model-picker.json");
+	const config = readJson(configPath);
+	const raw = config?.autoLoad;
+	const entries = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
+	return [...new Set(entries.filter((entry: unknown): entry is string => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean))];
 }
 
 interface Endpoint {
@@ -580,12 +591,11 @@ export function chooseForContext(candidates: Candidate[], neededTokens: number):
 }
 
 export function keepCachedModel(
-	reason: string,
+	_reason: string,
 	previous: { provider: string; id: string } | undefined,
 	candidates: Candidate[],
 ): boolean {
 	if (!previous) return false;
-	if (reason === "continuation" || reason === "retry") return true;
 	return candidates.some((candidate) => candidate.model.provider === previous.provider && candidate.model.id === previous.id);
 }
 
@@ -710,10 +720,65 @@ export async function collectCandidates(
 	return candidates;
 }
 
+function isLocalLmStudio(source: Source): boolean {
+	if (source.type !== "lmstudio") return false;
+	return source.urls.some((value) => {
+		try {
+			const host = new URL(value).hostname;
+			return host === "localhost" || host === "::1" || host === "[::1]" || host.startsWith("127.");
+		} catch {
+			return false;
+		}
+	});
+}
+
+function lmStudioCli(): string {
+	const configured = process.env.LM_STUDIO_CLI;
+	if (configured) return configured;
+	const local = path.join(os.homedir(), ".lmstudio", "bin", process.platform === "win32" ? "lms.exe" : "lms");
+	return fs.existsSync(local) ? local : "lms";
+}
+
+function loadLmStudioModel(source: Source, modelKey: string): Promise<{ ok: boolean; detail?: string }> {
+	if (!isLocalLmStudio(source)) return Promise.resolve({ ok: false, detail: "auto-load only works with a local LM Studio server" });
+	return new Promise((resolve) => {
+		let output = "";
+		let settled = false;
+		const finish = (result: { ok: boolean; detail?: string }) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve(result);
+		};
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(lmStudioCli(), ["load", modelKey, "--yes"], { stdio: ["ignore", "pipe", "pipe"] });
+		} catch (error: any) {
+			resolve({ ok: false, detail: String(error?.message || error) });
+			return;
+		}
+		const timer = setTimeout(() => {
+			child.kill("SIGTERM");
+			finish({ ok: false, detail: "load timed out" });
+		}, 180_000);
+		const append = (chunk: unknown) => {
+			if (output.length < 4000) output += String(chunk);
+		};
+		child.stdout?.on("data", append);
+		child.stderr?.on("data", append);
+		child.on("error", (error: any) => finish({ ok: false, detail: String(error?.message || error) }));
+		child.on("close", (code) => {
+			if (code === 0) finish({ ok: true });
+			else finish({ ok: false, detail: output.trim().split("\n").filter(Boolean).slice(-3).join(" | ") || `lms load exited with code ${code}` });
+		});
+	});
+}
+
 export function virtualModelDefinition(
 	pi: any,
 	fetchImpl: FetchLike = fetch,
 	cacheMs = DISCOVERY_CACHE_MS,
+	loadImpl: (source: Source, modelKey: string) => Promise<{ ok: boolean; detail?: string }> = loadLmStudioModel,
 ): {
 	provider: string;
 	id: string;
@@ -729,8 +794,8 @@ export function virtualModelDefinition(
 	let lastHealthByKey = new Map<string, { ok: boolean; detail?: string }>();
 	let lastSources: Source[] = [];
 
-	async function candidatesFor(ctx: ExtensionContext, signal?: AbortSignal): Promise<Candidate[]> {
-		if (cached.length && Date.now() - cachedAt < cacheMs) return cached;
+	async function candidatesFor(ctx: ExtensionContext, signal?: AbortSignal, forceRefresh = false): Promise<Candidate[]> {
+		if (!forceRefresh && cached.length && Date.now() - cachedAt < cacheMs) return cached;
 		const sources = resolveSources();
 		lastSources = sources;
 		try {
@@ -742,10 +807,6 @@ export function virtualModelDefinition(
 			lastHealthByKey = new Map(sources.map((s) => [`${s.type}|${s.provider}|${s.urls.join(",")}`, (s as any)._lastHealth || { ok: false, detail: "discovery failed" }]));
 		}
 		return cached;
-	}
-
-	function physicalFallback(ctx: ExtensionContext): any {
-		return (ctx?.modelRegistry?.getAll?.() || []).find((model: any) => !isVirtual(model) && model.api !== VIRTUAL_API);
 	}
 
 	return {
@@ -766,23 +827,38 @@ export function virtualModelDefinition(
 				? request.thinkingLevel ?? sameTurnLevel ?? "off"
 				: sameTurnLevel ?? request.thinkingLevel ?? "off";
 			const previous = request.previous?.model;
+			const failed = request.failed?.model;
 			const overflow = /context size|context length|overflow/i.test(String(request.failed?.message?.errorMessage || ""));
-			if (request.reason === "retry" && request.failed?.model && !overflow) {
-				return { model: request.failed.model, thinkingLevel: levelFor(request.failed.model, wantedLevel) };
+			let candidates = await candidatesFor(ctx, request.signal);
+			const isLoaded = (model: any) => Boolean(model && !isVirtual(model) && keepCachedModel(request.reason, model, candidates));
+			if (request.reason === "retry" && failed && !overflow && isLoaded(failed)) {
+				return { model: failed, thinkingLevel: levelFor(failed, wantedLevel) };
 			}
-			if (request.reason === "continuation" && previous && !overflow) {
+			if (request.reason === "continuation" && previous && !overflow && isLoaded(previous)) {
 				return { model: previous, thinkingLevel: levelFor(previous, wantedLevel) };
 			}
-			const candidates = await candidatesFor(ctx, request.signal);
 			const sources = lastSources.length ? lastSources : resolveSources();
+			let autoLoadError: string | undefined;
+			if (request.reason === "user" && previous && !overflow && !isLoaded(previous) && resolveAutoLoad().includes(previous.id)) {
+				const source = sources.find((s) => s.type === "lmstudio" && s.provider === previous.provider);
+				if (source) {
+					const loaded = await loadImpl(source, previous.id);
+					if (loaded.ok) {
+						candidates = await candidatesFor(ctx, request.signal, true);
+						if (!isLoaded(previous)) autoLoadError = `auto-loaded ${previous.provider}/${previous.id}, but it is still not reported loaded`;
+					} else {
+						autoLoadError = `could not auto-load ${previous.provider}/${previous.id}: ${loaded.detail || "lms load failed"}`;
+					}
+				}
+			}
 			const needed = messageTokens(request.messages) + 4000;
 			const fitting = candidates.filter((candidate) => (candidate.discovered.contextWindow || 0) >= needed);
-			if (!overflow && previous && fitting.some((candidate) => candidate.model.provider === previous.provider && candidate.model.id === previous.id)) {
+			if (!overflow && previous && isLoaded(previous) && fitting.some((candidate) => candidate.model.provider === previous.provider && candidate.model.id === previous.id)) {
 				return { model: previous, thinkingLevel: levelFor(previous, wantedLevel) };
 			}
 			const best = chooseForContext(candidates, needed);
 			if (best?.model) return { model: best.model, thinkingLevel: levelFor(best.model, wantedLevel) };
-			if (previous && !isVirtual(previous)) return { model: previous, thinkingLevel: levelFor(previous, wantedLevel) };
+			if (autoLoadError) throw new Error(`dynamic-model-picker: ${autoLoadError}`);
 			const strataDown = sources.find((s) => {
 				if (!isStrataLike(s)) return false;
 				const h = (s as any)._lastHealth || lastHealthByKey.get(`${s.type}|${s.provider}|${s.urls.join(",")}`);
@@ -793,20 +869,6 @@ export function virtualModelDefinition(
 				const h = (s as any)._lastHealth || lastHealthByKey.get(`${s.type}|${s.provider}|${s.urls.join(",")}`);
 				return h?.ok === false;
 			});
-			const physical = physicalFallback(ctx);
-			const onlyStrata = sources.length > 0 && sources.every(isStrataLike);
-			const onlyLlamaCpp = sources.length > 0 && sources.every(isLlamaCppLike);
-			if (strataDown && (onlyStrata || !physical)) {
-				const h = (strataDown as any)._lastHealth || lastHealthByKey.get(`${strataDown.type}|${strataDown.provider}|${strataDown.urls.join(",")}`);
-				throw new Error(strataActionableError(strataDown, h));
-			}
-			if (llamacppDown && (onlyLlamaCpp || !physical)) {
-				const h = (llamacppDown as any)._lastHealth || lastHealthByKey.get(`${llamacppDown.type}|${llamacppDown.provider}|${llamacppDown.urls.join(",")}`);
-				const base = llamacppDown.urls[0] || DEFAULT_LLAMACPP_URL;
-				const detail = h?.detail ? ` (${h.detail})` : "";
-				throw new Error(`llama.cpp ${llamacppDown.provider} at ${base} unavailable${detail}; start llama-server on 8080`);
-			}
-			if (physical) return { model: physical, thinkingLevel: levelFor(physical, wantedLevel) };
 			if (strataDown) {
 				const h = (strataDown as any)._lastHealth || lastHealthByKey.get(`${strataDown.type}|${strataDown.provider}|${strataDown.urls.join(",")}`);
 				throw new Error(strataActionableError(strataDown, h));
@@ -817,7 +879,7 @@ export function virtualModelDefinition(
 				const detail = h?.detail ? ` (${h.detail})` : "";
 				throw new Error(`llama.cpp ${llamacppDown.provider} at ${base} unavailable${detail}; start llama-server on 8080`);
 			}
-			throw new Error("dynamic-model-picker: no physical model available");
+			throw new Error("dynamic-model-picker: no loaded model available");
 		},
 	};
 }
