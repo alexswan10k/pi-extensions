@@ -1822,8 +1822,30 @@ for (const errorMessage of ["context length exceeded", "prompt is too long for t
   assert.equal(s.sent.length, 0, "nothing resent");
 }
 {
-  // No checkpoint on standby: nothing smaller can be sent, so the model is told once, on its next turn, to checkpoint.
+  // No checkpoint on standby: an emergency cut is built from the goal, working memory and latest
+  // messages, so the oversized prompt is never sent again.
   const s = boot("sess-overflow-nocp", { tokens: 40000, branch: BRANCH.map((e) => ({ ...e })) });
+  await s.events.session_start({}, s.ctx);
+  s.ctx.isIdle = () => true;
+  const clock = fakeClock();
+  try {
+    await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
+    await s.events.message_end(failed(OVERFLOW), s.ctx);
+    await s.events.agent_end({}, s.ctx);
+    assert.ok(s.readMemory().cut, "an emergency cut is applied");
+    assert.match(s.readMemory().cut.checkpoint, /Automatic emergency checkpoint/, "marked as an emergency checkpoint");
+    assert.match(s.readMemory().cut.checkpoint, /also add a watchdog/, "keeps the latest exchange for continuity");
+    assert.match(notified(s), /emergency-compacted/, "the user is told an emergency compaction ran");
+    clock.fire(clock.pending(50)[0]);
+    assert.equal(s.sent.length, 1, "the prompt is resent once on the smaller prefix");
+    assert.equal(s.sent[0].msg, "q", "the same prompt");
+  } finally {
+    clock.restore();
+  }
+}
+{
+  // Empty history: there is nothing to cut, so the overflow notice still fires once on the next turn.
+  const s = boot("sess-overflow-empty", { tokens: 40000, branch: [] });
   await s.events.session_start({}, s.ctx);
   s.ctx.isIdle = () => true;
   await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q" }, s.ctx);
@@ -1839,6 +1861,50 @@ for (const errorMessage of ["context length exceeded", "prompt is too long for t
   s.branch.push({ type: "custom_message", customType: next.message.customType, content: next.message.content, id: "ov1", parentId: null });
   const again = await s.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "q3" }, s.ctx);
   assert.equal(again.message, undefined, "told once, not on every turn");
+}
+
+// ---- Phase 28b: a request at the window edge compacts before the provider can reject it ----
+{
+  // A standby checkpoint applies at the window edge even without waiting for grace turns.
+  const s = boot("sess-near-window-standby", { tokens: 100000, window: 100000, branch: BRANCH.map((e) => ({ ...e })) });
+  await s.events.session_start({}, s.ctx);
+  await s.tools.checkpoint.execute("nw1", { summary: "standby near window", continueAfter: false }, undefined, undefined, s.ctx);
+  const msgs = BRANCH.map((e) => e.message);
+  await s.events.context({ messages: msgs }, s.ctx);
+  const out = await s.events.context_with_system({ messages: msgs }, s.ctx);
+  assert.ok(out?.messages, "the outgoing request is elided");
+  assert.equal(out.messages[0].role, "compactionSummary", "checkpoint rides the head");
+  assert.match(s.readMemory().cut.checkpoint, /standby near window/, "the standby is applied at the window edge");
+  assert.equal(s.readMemory().overBudgetTurns, 0, "no grace turn was needed");
+}
+{
+  // No standby: an emergency cut is built on the spot from a large new message, using the
+  // projected request estimate even when pi's last reported usage is still small.
+  const huge = { role: "user", content: "x".repeat(400000) };
+  const branch = [...BRANCH.map((e) => ({ ...e })), { id: "huge", type: "message", message: huge }];
+  const s = boot("sess-near-window-emergency", { tokens: 1000, window: 100000, branch });
+  await s.events.session_start({}, s.ctx);
+  const msgs = branch.map((e) => e.message);
+  await s.events.context({ messages: msgs }, s.ctx);
+  const out = await s.events.context_with_system({ messages: msgs }, s.ctx);
+  assert.ok(out?.messages, "an emergency cut keeps the request sendable");
+  assert.equal(out.messages[0].role, "compactionSummary", "emergency checkpoint rides the head");
+  assert.match(out.messages[0].summary, /Automatic emergency checkpoint/, "marked as an emergency checkpoint");
+  assert.ok(out.messages.length - 1 < msgs.length, "earlier history is elided");
+  assert.match(notified(s), /emergency-compacted/, "the user is told an emergency compaction ran");
+  assert.ok(s.readMemory().cut, "the emergency cut is persisted");
+}
+{
+  // Below the window edge a standby is left alone (normal grace/lock rules still decide).
+  const s = boot("sess-below-window-standby", { tokens: 60000, window: 100000, branch: BRANCH.map((e) => ({ ...e })) });
+  await s.events.session_start({}, s.ctx);
+  await s.tools.checkpoint.execute("bw1", { summary: "stays standby", continueAfter: false }, undefined, undefined, s.ctx);
+  const msgs = BRANCH.map((e) => e.message);
+  await s.events.context({ messages: msgs }, s.ctx);
+  const out = await s.events.context_with_system({ messages: msgs }, s.ctx);
+  assert.equal(out, undefined, "below the window edge the standby is left alone");
+  assert.equal(s.readMemory().cut, null, "no cut");
+  assert.equal(s.readMemory().proposals.length, 1, "still proposed");
 }
 
 // Context edits: pi leaves a null-replacement target out of what it sends, so raw branch positions

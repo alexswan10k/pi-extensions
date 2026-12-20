@@ -1432,7 +1432,17 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       ctx.ui?.notify?.("waypoint: the checkpoint boundary no longer matches the transcript; the checkpoint was dropped and the history is sent in full.", "warning");
       return null;
     }
+    return commitCut(ctx, job, snap, { deliver: opts.deliver });
+  }
 
+  // Record a cut and render its checkpoint. Shared by agent checkpoints and the emergency cut.
+  // No pi compaction entry is written: the transcript file stays whole; only the window shrinks.
+  function commitCut(
+    ctx: ExtensionContext,
+    job: PendingCompaction,
+    snap: CutSnapshot,
+    opts: { deliver: boolean },
+  ): CutCheckpoint {
     const { checkpoint, kvKeys, degraded } = renderCheckpoint(ctx, job);
     const createdAt = new Date().toISOString();
     const cut: CutCheckpoint = { checkpoint, prefixCount: snap.prefixCount, anchorRole: snap.anchorRole, anchorSample: snap.anchorSample, anchorId: snap.anchorId, createdAt };
@@ -1470,6 +1480,49 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     } else {
       ctx.ui?.notify?.("Self-compaction complete (agent paused).", "info");
     }
+    return cut;
+  }
+
+  const EMERGENCY_RECAP_CHARS = 2000;
+  // Deterministic fallback when the context is at the model's limit and no usable agent
+  // checkpoint exists. Keeps the goal, working memory and latest exchange; drops the rest.
+  function emergencySummary(body: any[]): string {
+    const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+    const lastUser = [...body].reverse().find((m) => m?.role === "user");
+    const lastAssistant = [...body]
+      .reverse()
+      .find((m) => m?.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted");
+    const parts = [
+      "[Automatic emergency checkpoint] The context reached the model's limit with no usable agent-written checkpoint on standby. Earlier history was elided to keep the session alive; rely on the session goal and working memory below, and re-read files if needed.",
+    ];
+    const userText = lastUser ? messageSample(lastUser).trim() : "";
+    if (userText) parts.push(`Most recent user request:\n${clip(userText, EMERGENCY_RECAP_CHARS)}`);
+    const assistantText = lastAssistant ? messageSample(lastAssistant).trim() : "";
+    if (assistantText) parts.push(`Most recent assistant message:\n${clip(assistantText, EMERGENCY_RECAP_CHARS)}`);
+    return parts.join("\n\n");
+  }
+
+  function snapshotOfMessages(body: any[]): CutSnapshot | null {
+    const prefixCount = answeredBoundaryMessages(body);
+    if (prefixCount <= 0) return null;
+    const anchor = anchorOfMessages(body.slice(0, prefixCount));
+    return anchor ? { prefixCount, anchorRole: anchor.role, anchorSample: anchor.sample } : null;
+  }
+
+  function applyEmergencyCut(ctx: ExtensionContext, body: any[]): CutCheckpoint | null {
+    const snap = snapshotOfMessages(body);
+    if (!snap) return null;
+    clearProposals();
+    const job: PendingCompaction = {
+      summary: emergencySummary(body),
+      keepFirstTurns: 1,
+      continueAfter: false,
+    };
+    const cut = commitCut(ctx, job, snap, { deliver: false });
+    ctx.ui?.notify?.(
+      "waypoint: context reached the model's limit with no usable checkpoint — emergency-compacted from the goal, working memory and latest messages.",
+      "warning",
+    );
     return cut;
   }
 
@@ -1699,7 +1752,11 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
       return;
     }
     const hadStanding = proposalList().length > 0;
-    const cut = hadStanding ? applyProposals(ctx, { deliver: false, body: projectedMessages(ctx) ?? undefined }) : null;
+    const projected = projectedMessages(ctx) ?? state.contextBody ?? undefined;
+    let cut = hadStanding ? applyProposals(ctx, { deliver: false, body: projected }) : null;
+    // No usable agent checkpoint (or its boundary stopped matching): build an emergency one
+    // instead, so an overflow never leaves the session stuck sending the same oversized prompt.
+    if (!cut && Array.isArray(projected)) cut = applyEmergencyCut(ctx, projected);
     if (!cut) {
       state.overflowNoticePending = true;
       ctx.ui?.notify?.(
@@ -1773,14 +1830,15 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
 
   // Apply pending checkpoints to the request about to go out. Pending checkpoints are rolled
   // into one summary; the latest snapshot defines the cut boundary. Returns messages to send.
-  function cutForRequest(ctx: ExtensionContext, messages: any[]): { messages: any[]; rolledUp: number } | undefined {
+  function cutForRequest(ctx: ExtensionContext, messages: any[], emergency = false): { messages: any[]; rolledUp: number } | undefined {
     const body = state.contextBody;
     if (!Array.isArray(body)) {
       ctx.ui?.notify?.("waypoint: cannot apply the checkpoint before this turn (no transcript captured); it stays proposed.", "warning");
       return undefined;
     }
     const rolledUp = proposalList().length;
-    const cut = rolledUp ? applyProposals(ctx, { deliver: false, body }) : null;
+    let cut = rolledUp ? applyProposals(ctx, { deliver: false, body }) : null;
+    if (!cut && emergency) cut = applyEmergencyCut(ctx, body);
     if (!cut) return undefined; // nothing changed but the proposals: the cut, grace count and floor stand
     const head = messages[0]?.role === "system" ? [messages[0]] : [];
     const tail = collapseRetriedPrompts(body.slice(cut.prefixCount));
@@ -3211,21 +3269,33 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     return { messages: [checkpoint, ...collapseRetriedPrompts(msgs)] };
   });
 
-  // Apply pending checkpoints on the outgoing request when forced (applyNow / checkpoint now / hard lock).
+  // Apply pending checkpoints on the outgoing request when forced (applyNow / checkpoint now / hard lock),
+  // or when the request is about to exceed the model window. If no usable checkpoint is on standby
+  // at the window edge, an emergency cut keeps the request sendable.
   pi.on("context_with_system", async (event: any, ctx: ExtensionContext) => {
-    if (!state.persisted.enabled || !proposalList().length) return;
-    const p = latestProposal();
-    if (!p) return;
-    const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
-    const shouldApply = p.applyOnProposal || hardLimit;
-    if (!shouldApply) return;
+    if (!state.persisted.enabled) return;
     const messages: any[] = Array.isArray(event?.messages) ? event.messages : [];
-    const out = cutForRequest(ctx, messages);
-    if (out) {
-      const n = out.rolledUp;
-      ctx.ui?.notify?.(`Applied ${n > 1 ? `${n} rolled-up checkpoints` : "checkpoint"} before this turn.`, "info");
-      return { messages: out.messages };
+    const { tokens, physicalWindow } = getBudgetMetrics(ctx);
+    const headTokens = Math.max(0, state.persisted.cacheFloorTokens - state.persisted.floorCheckpointTokens);
+    let bodyTokens = 0;
+    for (const m of messages) if (m?.role !== "system") bodyTokens += estimateMessageTokens(m);
+    const nearWindow = physicalWindow > 0 && Math.max(tokens, headTokens + bodyTokens) >= physicalWindow;
+    const p = latestProposal();
+    const hardLimit = state.persisted.overBudgetTurns > state.persisted.graceTurns;
+    const shouldApply = !!p && (p.applyOnProposal || hardLimit || nearWindow);
+    if (shouldApply) {
+      const out = cutForRequest(ctx, messages);
+      if (out) {
+        const n = out.rolledUp;
+        ctx.ui?.notify?.(`Applied ${n > 1 ? `${n} rolled-up checkpoints` : "checkpoint"} before this turn.`, "info");
+        return { messages: out.messages };
+      }
     }
+    if (nearWindow) {
+      const out = cutForRequest(ctx, messages, true);
+      if (out) return { messages: out.messages };
+    }
+    return;
   });
 
   // Execute queued checkpoint as soon as the agent turn settles
