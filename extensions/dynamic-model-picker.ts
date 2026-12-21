@@ -276,6 +276,30 @@ export function resolveAutoLoad(options: ResolveOptions = {}): string[] {
 	return [...new Set(entries.filter((entry: unknown): entry is string => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean))];
 }
 
+// Auto-routing allow/deny filter (substring, case-insensitive; deny wins). Without an explicit
+// `deny` in the config, mistral-large is denied by default: strata /v1/models listings carry no
+// load signal, so every listed model looks "loaded" and the biggest-param rule would otherwise
+// auto-pick Mistral-Large 52B over Qwen4/Glimmer. Explicit --model selection is unaffected.
+export function resolveModelFilter(options: ResolveOptions = {}): { allow: string[]; deny: string[] } {
+	const home = options.homeDir || os.homedir();
+	const dir = agentDir(home);
+	const configPath = options.configPath || process.env.DYNAMIC_MODEL_PICKER_CONFIG || path.join(dir, "dynamic-model-picker.json");
+	const config = readJson(configPath);
+	const parseList = (raw: unknown): string[] =>
+		Array.isArray(raw) ? [...new Set(raw.filter((entry: unknown): entry is string => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean))] : [];
+	return {
+		allow: parseList(config?.allow),
+		deny: Array.isArray(config?.deny) ? parseList(config.deny) : ["mistral-large"],
+	};
+}
+
+export function modelAllowed(id: string, filter: { allow: string[]; deny: string[] }): boolean {
+	const lower = String(id || "").toLowerCase();
+	if (filter.deny.some((pattern) => lower.includes(pattern.toLowerCase()))) return false;
+	if (filter.allow.length && !filter.allow.some((pattern) => lower.includes(pattern.toLowerCase()))) return false;
+	return true;
+}
+
 interface Endpoint {
 	base: string;
 	url: string;
@@ -695,6 +719,7 @@ export async function collectCandidates(
 	fetchImpl: FetchLike = fetch,
 	signal?: AbortSignal,
 ): Promise<Candidate[]> {
+	const filter = resolveModelFilter();
 	const candidates: Candidate[] = [];
 	let order = 0;
 	for (const source of sources) {
@@ -709,6 +734,7 @@ export async function collectCandidates(
 			const registerable = singleInstance ? models.filter((m) => m.available !== false && m.loaded !== false) : models;
 			ensureRegistered(pi, ctx, source, base, registerable);
 			for (const discovered of models) {
+				if (!modelAllowed(discovered.id, filter)) continue;
 				if (discovered.available === false || (singleInstance && discovered.loaded === false)) continue;
 				const model = ctx?.modelRegistry?.find?.(source.provider, discovered.id);
 				if (model) candidates.push({ model, source, discovered, base, order: order++ });
@@ -839,7 +865,7 @@ export function virtualModelDefinition(
 			}
 			const sources = lastSources.length ? lastSources : resolveSources();
 			let autoLoadError: string | undefined;
-			if (request.reason === "user" && previous && !overflow && !isLoaded(previous) && resolveAutoLoad().includes(previous.id)) {
+			if (request.reason === "user" && previous && !overflow && !isLoaded(previous) && modelAllowed(previous.id, resolveModelFilter()) && resolveAutoLoad().includes(previous.id)) {
 				const source = sources.find((s) => s.type === "lmstudio" && s.provider === previous.provider);
 				if (source) {
 					const loaded = await loadImpl(source, previous.id);

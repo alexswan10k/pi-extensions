@@ -132,6 +132,22 @@ assert.equal(mod.shouldSwitch("startup", ["node", "pi", "-m", "x"]), false);
 assert.equal(mod.shouldSwitch("startup", ["node", "pi", "--provider=x"]), false);
 assert.equal(mod.shouldSwitch("resume", ["node", "pi"]), false);
 
+// Model filter: mistral-large denied by default; config allow/deny are substring matches, deny wins.
+assert.deepEqual(mod.resolveModelFilter({ homeDir: home }), { allow: [], deny: ["mistral-large"] }, "default denies mistral-large");
+assert.equal(mod.modelAllowed("mistral-large-4-1t-a52b", mod.resolveModelFilter({ homeDir: home })), false);
+assert.equal(mod.modelAllowed("qwen/qwen4-35b-a3b", mod.resolveModelFilter({ homeDir: home })), true);
+assert.equal(mod.modelAllowed("meta/muse-glimmer-1.5", mod.resolveModelFilter({ homeDir: home })), true);
+const filterConfig = path.join(home, "filter.json");
+fs.writeFileSync(filterConfig, JSON.stringify({ allow: ["qwen4", "glimmer"], deny: ["qwen3.8"] }));
+const explicitFilter = mod.resolveModelFilter({ homeDir: home, configPath: filterConfig });
+assert.deepEqual(explicitFilter, { allow: ["qwen4", "glimmer"], deny: ["qwen3.8"] });
+assert.equal(mod.modelAllowed("qwen/qwen4-35b-a3b", explicitFilter), true);
+assert.equal(mod.modelAllowed("meta/muse-glimmer-1.5", explicitFilter), true);
+assert.equal(mod.modelAllowed("unsloth/qwen3.8-27b", explicitFilter), false, "deny wins over allow");
+assert.equal(mod.modelAllowed("mistral-large-4-1t-a52b", explicitFilter), false, "non-allowlisted models are excluded");
+fs.writeFileSync(filterConfig, JSON.stringify({ deny: [] }));
+assert.deepEqual(mod.resolveModelFilter({ homeDir: home, configPath: filterConfig }).deny, [], "explicit empty deny disables the default");
+
 const candidate = (id, provider, order) => ({ model: { id, provider }, discovered: { id }, source: { provider }, base: "http://x", order });
 assert.equal(
 	mod.pickBest([
