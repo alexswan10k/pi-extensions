@@ -1550,6 +1550,148 @@ const setTokens = (s, tokens) => { s.ctx.getContextUsage = () => ({ contextWindo
   assert.match(mem.content[0].text, /disabled/i, "memory_store tool reports disabled for orca bot");
 }
 
+// ---- Phase 24c: settle poke skips one-shot automation runs and NO_REPLY turns ----
+{
+  const botCwd = `${os.homedir()}/.orca/bots/test-bot`;
+
+  // 1. One-shot automation session (branch starts with automation prompt): never pokes at settle
+  {
+    const autoPrompt = "[Orca sent this automation run. Check status and report any issues.]";
+    const branch = [
+      { id: "a1", type: "message", message: { role: "user", content: autoPrompt } },
+    ];
+    const auto = boot("sess-orca-auto-oneshot", { cwd: botCwd, branch });
+    await auto.events.session_start({}, auto.ctx);
+    await auto.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: autoPrompt }, auto.ctx);
+    const reply = { role: "assistant", content: [{ type: "text", text: "All checks passed." }] };
+    branch.push({ id: "a2", type: "message", message: reply });
+    await auto.events.message_end({ message: reply }, auto.ctx);
+    await auto.events.agent_end({ messages: [reply] }, auto.ctx);
+    await auto.events.agent_settled({ aborted: false }, auto.ctx);
+    assert.equal(auto.sent.length, 0, "one-shot automation session does not trigger settle poke");
+    assert.equal(auto.readMemory().settleNudgePending, false, "settle latch remains false on one-shot automation");
+  }
+
+  // 2. One-shot automation session with content-block user prompt & empty initial branch fallback
+  {
+    const autoPrompt = "[Orca sent this automation run. Daily digest.]";
+    const autoEmpty = boot("sess-orca-auto-empty", { cwd: botCwd, branch: [] });
+    await autoEmpty.events.session_start({}, autoEmpty.ctx);
+    await autoEmpty.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: autoPrompt }, autoEmpty.ctx);
+    const reply = { role: "assistant", content: "Digest complete." };
+    await autoEmpty.events.message_end({ message: reply }, autoEmpty.ctx);
+    await autoEmpty.events.agent_end({ messages: [reply] }, autoEmpty.ctx);
+    await autoEmpty.events.agent_settled({ aborted: false }, autoEmpty.ctx);
+    assert.equal(autoEmpty.sent.length, 0, "fresh one-shot automation run without branch user entry does not poke");
+
+    const blockBranch = [
+      { id: "b1", type: "message", message: { role: "user", content: [{ type: "text", text: autoPrompt }] } },
+      { id: "b2", type: "message", message: { role: "assistant", content: "Done." } },
+    ];
+    const autoBlock = boot("sess-orca-auto-block", { cwd: botCwd, branch: blockBranch });
+    await autoBlock.events.session_start({}, autoBlock.ctx);
+    await autoBlock.events.agent_settled({ aborted: false }, autoBlock.ctx);
+    assert.equal(autoBlock.sent.length, 0, "content-block one-shot automation prompt does not poke");
+  }
+
+  // 3. Persistent interactive bot chat: pokes on real turns, stays silent on NO_REPLY
+  {
+    const branch = [
+      { id: "h1", type: "message", message: { role: "user", content: "Morning, how are things looking?" } },
+    ];
+    const chat = boot("sess-orca-persistent", { cwd: botCwd, branch });
+    await chat.events.session_start({}, chat.ctx);
+
+    // Turn 1: normal interactive reply -> triggers settle poke
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "Morning, how are things looking?" }, chat.ctx);
+    const reply1 = { role: "assistant", content: [{ type: "text", text: "Everything is green." }] };
+    branch.push({ id: "h2", type: "message", message: reply1 });
+    await chat.events.message_end({ message: reply1 }, chat.ctx);
+    await chat.events.agent_end({ messages: [reply1] }, chat.ctx);
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 1, "normal interactive bot turn triggers settle poke");
+    assert.match(chat.sent[0].msg, /settle_compact_poke/, "poke is settle_compact_poke");
+
+    // Turn 2: plain-string NO_REPLY -> does NOT trigger settle poke
+    branch.push({ id: "h3", type: "message", message: { role: "user", content: "Heartbeat check" } });
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "Heartbeat check" }, chat.ctx);
+    const noReply1 = { role: "assistant", content: "NO_REPLY" };
+    branch.push({ id: "h4", type: "message", message: noReply1 });
+    await chat.events.message_end({ message: noReply1 }, chat.ctx);
+    await chat.events.agent_end({ messages: [noReply1] }, chat.ctx);
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 1, "plain NO_REPLY turn does not trigger settle poke");
+
+    // Turn 3: tool call followed by thinking + whitespace-padded NO_REPLY block -> does NOT trigger settle poke
+    branch.push({ id: "h5", type: "message", message: { role: "user", content: "Check queue" } });
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "Check queue" }, chat.ctx);
+    const toolStep = { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: {} }] };
+    const noReplyThinking = {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Queue is empty, nothing to report." },
+        { type: "text", text: "  NO_REPLY\n" },
+      ],
+    };
+    branch.push({ id: "h6", type: "message", message: toolStep });
+    branch.push({ id: "h7", type: "message", message: { role: "toolResult", toolCallId: "tc1", toolName: "bash", content: [{ type: "text", text: "0 items" }] } });
+    branch.push({ id: "h8", type: "message", message: noReplyThinking });
+    await chat.events.message_end({ message: toolStep }, chat.ctx);
+    await chat.events.message_end({ message: noReplyThinking }, chat.ctx);
+    await chat.events.agent_end({ messages: [toolStep, noReplyThinking] }, chat.ctx);
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 1, "thinking + NO_REPLY turn does not trigger settle poke");
+
+    // Turn 4: automation message arriving inside a persistent chat that answers NO_REPLY -> no poke
+    const inChatAuto = "[Orca sent this automation run. Poll notifications.]";
+    branch.push({ id: "h9", type: "message", message: { role: "user", content: inChatAuto } });
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: inChatAuto }, chat.ctx);
+    const noReplyAuto = { role: "assistant", content: [{ type: "text", text: "NO_REPLY" }] };
+    branch.push({ id: "h10", type: "message", message: noReplyAuto });
+    await chat.events.message_end({ message: noReplyAuto }, chat.ctx);
+    await chat.events.agent_end({ messages: [noReplyAuto] }, chat.ctx);
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 1, "in-chat automation turn with NO_REPLY does not poke");
+
+    // Turn 5: automation message inside a persistent chat that replies with real content -> DOES poke
+    branch.push({ id: "h11", type: "message", message: { role: "user", content: inChatAuto } });
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: inChatAuto }, chat.ctx);
+    const alertReply = { role: "assistant", content: [{ type: "text", text: "Heads up: build failed." }] };
+    branch.push({ id: "h12", type: "message", message: alertReply });
+    await chat.events.message_end({ message: alertReply }, chat.ctx);
+    await chat.events.agent_end({ messages: [alertReply] }, chat.ctx);
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 2, "persistent chat with substantive reply after automation message still pokes");
+
+    // Turn 6: reply mentioning NO_REPLY alongside other text is NOT treated as silent -> DOES poke
+    branch.push({ id: "h13", type: "message", message: { role: "user", content: "Why did you reply?" } });
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "Why did you reply?" }, chat.ctx);
+    const partialReply = { role: "assistant", content: "I skipped NO_REPLY because there was an alert." };
+    branch.push({ id: "h14", type: "message", message: partialReply });
+    await chat.events.message_end({ message: partialReply }, chat.ctx);
+    await chat.events.agent_end({ messages: [partialReply] }, chat.ctx);
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 3, "non-strict NO_REPLY text still triggers settle poke");
+
+    // Turn 7: branch-only NO_REPLY (without message_end) still suppresses poke
+    branch.push({ id: "h15", type: "message", message: { role: "user", content: "Quiet check" } });
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "Quiet check" }, chat.ctx);
+    branch.push({ id: "h16", type: "message", message: { role: "assistant", content: "NO_REPLY" } });
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 3, "branch-only NO_REPLY suppresses settle poke");
+
+    // Turn 8: next interactive turn after a NO_REPLY turn resumes settle poking
+    branch.push({ id: "h17", type: "message", message: { role: "user", content: "Summarize today" } });
+    await chat.events.before_agent_start({ systemPrompt: "base", messageType: "user", prompt: "Summarize today" }, chat.ctx);
+    const summaryReply = { role: "assistant", content: "All tasks completed cleanly." };
+    branch.push({ id: "h18", type: "message", message: summaryReply });
+    await chat.events.message_end({ message: summaryReply }, chat.ctx);
+    await chat.events.agent_end({ messages: [summaryReply] }, chat.ctx);
+    await chat.events.agent_settled({ aborted: false }, chat.ctx);
+    assert.equal(chat.sent.length, 4, "interactive turn after NO_REPLY resumes settle poke");
+  }
+}
+
 // ---- Phase 25: the settings file is opt-in and applies across sessions ----------
 {
   const settingsFile = path.join(dir, ".pi", "waypoint.json");
