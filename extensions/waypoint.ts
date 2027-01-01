@@ -330,6 +330,9 @@ interface RuntimeState {
   measureTtft: boolean; // the armed watch's first token is a warm-TTFT sample
   requestStartedAt: number | null;
   contextBody: any[] | null; // the transcript as the `context` hook received it, before any elision (never persisted)
+  firstUserPrompt: string | null; // fallback first real user prompt when the branch has no user entry yet (never persisted)
+  lastAssistantMessage: any | null; // final completed assistant message of the current turn (never persisted)
+  turnBranchStart: number; // branch length when the current turn started (never persisted)
   lastActiveAt: number; // idle clock: reset at every session start, never persisted
   latestCtx: ExtensionContext | null;
 }
@@ -337,6 +340,8 @@ interface RuntimeState {
 const GLOBAL_TIMER_KEY = "__pi_waypoint_timer_v1__";
 // Waypoint's own steering messages start with one of these tags. Anchored, so a user who types the name mid-sentence is still an incoming message.
 const WAYPOINT_POKE = /^\s*<(settle_compact_poke|waypoint_resume|force_compact|keep_awake_tick)[\s>]/;
+// Ephemeral one-shot Orca automation runs open with this prefix on their first user prompt.
+const ORCA_AUTOMATION_PROMPT = /^\s*\[Orca sent this automation run\./;
 const SETTLE_COMPACT_POKE =
   `<settle_compact_poke>At rest. If nothing is running in the background (tasks, subagents) and your working state is not already saved, save it with \`checkpoint\` (continueAfter: false). Leave applyNow unset: the checkpoint stays on standby and is only applied when it is needed. Otherwise do nothing.</settle_compact_poke>`;
 
@@ -409,6 +414,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     measureTtft: false,
     requestStartedAt: null,
     contextBody: null,
+    firstUserPrompt: null,
+    lastAssistantMessage: null,
+    turnBranchStart: 0,
     lastActiveAt: Date.now(),
     latestCtx: null,
   };
@@ -1607,6 +1615,56 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   }
   const userTextOf = (e: any): string | null =>
     e?.type === "message" && e.message?.role === "user" ? messageSample(e.message) : null;
+  // Visible reply text of an assistant message, ignoring thinking blocks and tool calls.
+  function assistantTextOf(m: any): string {
+    if (!m) return "";
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) {
+      return m.content
+        .filter((b: any) => (b?.type === "text" || b?.type === undefined) && typeof b?.text === "string")
+        .map((b: any) => b.text)
+        .join("");
+    }
+    return "";
+  }
+  function isNoReplyMessage(m: any): boolean {
+    if (!m || m.role !== "assistant") return false;
+    if (m.stopReason === "error" || m.stopReason === "aborted") return false;
+    if (Array.isArray(m.content) && m.content.some((b: any) => b?.type === "toolCall" || b?.type === "image")) {
+      return false;
+    }
+    return assistantTextOf(m).trim() === "NO_REPLY";
+  }
+  function firstRealUserText(ctx: ExtensionContext): string | null {
+    for (const e of branchOf(ctx)) {
+      const t = userTextOf(e);
+      if (t !== null && !WAYPOINT_POKE.test(t)) return t;
+    }
+    return null;
+  }
+  // Ephemeral one-shot Orca automation runs open with `[Orca sent this automation run.` as the
+  // session's first real user prompt. Persistent bot chats that started with a human prompt and
+  // later receive an automation message are not treated as one-shot sessions.
+  function isOneShotAutomationSession(ctx: ExtensionContext): boolean {
+    const firstUser = firstRealUserText(ctx) ?? state.firstUserPrompt;
+    return firstUser !== null && ORCA_AUTOMATION_PROMPT.test(firstUser);
+  }
+  function settledAssistantMessage(ctx: ExtensionContext): any | null {
+    if (state.lastAssistantMessage) return state.lastAssistantMessage;
+    const tail = sinceLastRealUser(branchOf(ctx).slice(state.turnBranchStart));
+    for (let i = tail.length - 1; i >= 0; i--) {
+      const e = tail[i];
+      if (
+        e?.type === "message" &&
+        e.message?.role === "assistant" &&
+        e.message.stopReason !== "error" &&
+        e.message.stopReason !== "aborted"
+      ) {
+        return e.message;
+      }
+    }
+    return null;
+  }
   // Entries since the context last shrank (the latest waypoint cut or pi compaction). Context
   // only grows in between, so "already told at this level" holds until the next shrink.
   function sinceLastShrink(branch: any[]): any[] {
@@ -3055,6 +3113,9 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.measureTtft = false;
     state.coldNoticePending = false;
     state.contextBody = null;
+    state.firstUserPrompt = null;
+    state.lastAssistantMessage = null;
+    state.turnBranchStart = 0;
     state.lastSentCutAt = null;
     state.lastSentTailTokens = 0;
     state.criticalTaggedThisRun = false;
@@ -3094,10 +3155,22 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     state.latestCtx = ctx;
     state.criticalTaggedThisRun = false;
     state.isBusy = true;
+    state.lastAssistantMessage = null;
+    state.turnBranchStart = branchOf(ctx).length;
     armRequestWatch(ctx, event);
     await refreshSlotCache(ctx); // after the TTFT watch starts, so a lookup never counts as a slow first token
     state.lastActiveAt = Date.now();
     const prompt = (event as any)?.prompt;
+    if (
+      ((event as any)?.messageType === "user" || (event as any)?.messageType === undefined) &&
+      typeof prompt === "string" &&
+      prompt.length > 0 &&
+      !WAYPOINT_POKE.test(prompt) &&
+      state.firstUserPrompt === null &&
+      firstRealUserText(ctx) === null
+    ) {
+      state.firstUserPrompt = prompt;
+    }
     if (
       (event as any)?.messageType === "user" &&
       typeof prompt === "string" &&
@@ -3299,7 +3372,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
   });
 
   // Execute queued checkpoint as soon as the agent turn settles
-  pi.on("agent_end", async (_event, ctx) => {
+  pi.on("agent_end", async (event, ctx) => {
     state.latestCtx = ctx;
     state.isBusy = false;
     state.lastActiveAt = Date.now();
@@ -3308,6 +3381,15 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     const overflow = state.overflowFailure;
     state.overflowFailure = null;
     state.turnReplay = null;
+    if (Array.isArray((event as any)?.messages)) {
+      for (let i = (event as any).messages.length - 1; i >= 0; i--) {
+        const m = (event as any).messages[i];
+        if (m?.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted") {
+          state.lastAssistantMessage = m;
+          break;
+        }
+      }
+    }
     updateFooterStatus(ctx);
 
     if (!state.persisted.enabled) return;
@@ -3348,6 +3430,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (msg.stopReason === "error" || msg.stopReason === "aborted") return;
     state.overflowFailure = null;
     state.turnReplay = null; // a response came back: a later overflow in this run is not a first-request overflow
+    state.lastAssistantMessage = msg;
     measureFloorFrom(ctx, msg);
     if (state.requestWatchArmed) {
       // No streamed delta seen (or provider doesn't emit message_update): completion counts as first response.
@@ -3362,6 +3445,7 @@ export default function selfPropagateExtension(pi: ExtensionAPI) {
     if (!state.persisted.enabled || !state.persisted.settleCompact) return;
     if (event.aborted || proposalList().length) return;
     if (state.persisted.settleCompacted || state.persisted.settleNudgePending) return;
+    if (isOneShotAutomationSession(ctx) || isNoReplyMessage(settledAssistantMessage(ctx))) return;
     state.persisted.settleNudgePending = true;
     saveState(ctx);
     pi.sendUserMessage(SETTLE_COMPACT_POKE, { deliverAs: "steer" });
